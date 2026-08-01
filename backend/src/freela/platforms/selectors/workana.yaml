@@ -1,0 +1,203 @@
+# Seletores da Workana.
+#
+# Cada chave é uma LISTA: o parser tenta cada seletor em ordem e usa o primeiro
+# que casar, registrando qual funcionou. Quando a Workana mudar o HTML, edite
+# este arquivo — não o código Python.
+#
+# Origem: extraídos do Freela Copilot v1 (`FREELA/src/automations.py`), que são
+# seletores validados contra o site real.
+
+meta:
+  base_url: "https://www.workana.com"
+  # Marcador que só existe quando NÃO estamos logados.
+  #
+  # É o que impede a falha silenciosa: deslogado, a Workana devolve a página de
+  # login com HTTP 200, o parser não acha card nenhum, e a busca "termina bem"
+  # com zero projetos. Sem esta checagem você conclui que não há trabalho —
+  # quando na verdade a sessão expirou.
+  logged_out_marker: "a[href*='/login']"
+  login_url: "https://www.workana.com/login"
+
+  # Marcadores de DESAFIO (captcha / "verificando seu navegador").
+  #
+  # Sem isto, um captcha é indistinguível de uma página lenta: a espera estoura,
+  # o parser não acha card nenhum, e a busca "termina bem" com zero projetos —
+  # enquanto a fila segue tentando e cavando mais fundo. É o mesmo modo de falha
+  # traiçoeiro do `logged_out_marker`, um degrau acima.
+  #
+  # Deliberadamente ABRANGENTE: um falso positivo custa uma pausa (barato); um
+  # falso negativo custa a conta (caro).
+  challenge_markers:
+    - "iframe[src*='recaptcha']"
+    - "iframe[src*='hcaptcha']"
+    - "iframe[src*='turnstile']"
+    - "iframe[title*='challenge']"
+    - "#challenge-running"        # Cloudflare "verificando seu navegador"
+    - "#cf-challenge-running"
+    - "div.g-recaptcha"
+    - "div.h-captcha"
+    - "form#challenge-form"
+  # Fallback textual, para o desafio que vier sem um seletor que a gente conheça.
+  # Comparado contra o texto do <body> em minúsculas, sem acento.
+  challenge_texts:
+    - "verifique que voce e humano"
+    - "verificando seu navegador"
+    - "verifying you are human"
+    - "checking your browser"
+    - "unusual traffic"
+    - "trafego incomum"
+    - "acesso negado"
+    - "access denied"
+  # Status HTTP que significam bloqueio, não erro de página.
+  challenge_statuses: [403, 429, 503]
+
+search_urls:
+  multimedia: "https://www.workana.com/jobs?category=design-multimedia&language=en%2Cpt&subcategory=make-or-edit-a-video"
+  programming: "https://www.workana.com/jobs?category=it-programming&language=en%2Cpt"
+  default: "https://www.workana.com/jobs?category=design-multimedia&language=en%2Cpt&subcategory=make-or-edit-a-video"
+
+listing:
+  card:
+    - "div.project-item.js-project"
+  card_featured:
+    - "div.project-item.js-project.project-item-featured"
+
+  # ATENÇÃO: o texto visível do título é TRUNCADO pela Workana
+  # ("...para E-commerc..."). O título completo vive no atributo `title` deste
+  # span. Lemos o atributo, não o texto.
+  title_full:
+    - "h2.project-title span[title]"
+  title_attribute: "title"
+  title_fallback:
+    - "h2.project-title"
+
+  link:
+    - "h2.project-title a"
+    - "a[href*='/job/']"
+  date:
+    - "div.project-main-details span.date"
+    - "span.date"
+  bids:
+    - "span.bids"
+  budget:
+    - ".values"
+  description:
+    - "div.html-desc.project-details"
+    - "div.project-details"
+  author:
+    - "span.author-info.user-name"
+    - ".author-info"
+
+  # Tags que a própria Workana atribui ao projeto. Sinal gratuito e forte.
+  skills:
+    - "div.skills a.skill h3"
+
+  # O dossiê do cliente (nota, projetos publicados, TAXA DE PAGAMENTO, país)
+  # está escondido, com HTML escapado, no atributo `data-content` deste botão.
+  client_dossier:
+    - "span.author-info button[data-content]"
+  client_dossier_attribute: "data-content"
+
+  # Presente quando já nos candidatamos: o botão vira "Ir para as mensagens".
+  applied_marker:
+    - "a.btn.btn-inverse"
+  applied_text: "Ir para as mensagens"
+
+detail:
+  description:
+    - "div.expander"
+    - "div.project-details"
+
+account:
+  connects_container:
+    - "span.pull-right"
+  connects_used:
+    - "strong"
+  notifications:
+    - "a.dropdown-toggle.nav__icon.navbar-icon span.wk2-icon-bell-b.with-messages"
+  messages:
+    - "a.dropdown-toggle.nav__icon.navbar-icon span.wk2-icon-messages-b.with-messages"
+  count_attribute: "data-count"
+  dashboard_url: "https://www.workana.com/dashboard?ref=logo_dashboard"
+
+proposal:
+  # A URL do formulário é a do projeto com /job/ trocado por /messages/bid/
+  url_from_job:
+    find: "/job/"
+    replace: "/messages/bid/"
+
+  close_chat:
+    - "a[title='Fechar']"
+
+  # Campo onde a página REALMENTE terminou de renderizar. O formulário da
+  # Workana é um app JS: esperamos este campo existir antes de preencher.
+  form_ready:
+    - "input[id='Amount']"
+
+  amount:
+    - "input[id='Amount']"
+  message:
+    - "textarea[id='BidContent']"
+  deadline:
+    - "input[id='BidDeliveryTime']"
+  deadline_text: "Conforme o necessário para o projeto."
+
+  # ATENÇÃO: estes seletores são VERBATIM do v1, que envia propostas com
+  # sucesso há 150+ projetos. NÃO troque por abreviação CSS (`.classe`) — a
+  # forma exata `[class='...']` casa só com a classe idêntica; a abreviada casa
+  # com qualquer elemento que CONTENHA as classes, e "btn btn-primary" é o botão
+  # padrão do Bootstrap, do qual há vários na página. A abreviação escolhia o
+  # botão errado no passo de confirmar anexos e derrubava o envio.
+  skills:
+    - "div[class='display-selector'] label[class='skill block-appear like-chip']"
+
+  # Portfólio: o mecanismo do v1 continua VÁLIDO no formulário atual
+  # (verificado: id="portfolio-0", "portfolio-1"... e label id="selectPortfolio"
+  # existem). O clique por índice funciona. O que muda é como o APP DECIDE quais
+  # índices entregar — isso vive na camada de serviço, não aqui.
+  portfolio_template: "div[id='portfolio-{ref}'] label[id='selectPortfolio']"
+  # Ícone que aparece quando o portfólio está SELECIONADO (verde, "verificado").
+  # Antes de clicar, o ícone é "circle-plus"; depois, "circle-verified".
+  # Usado para confirmar que a seleção pegou de verdade.
+  portfolio_selected_marker: "div[id='portfolio-{ref}'] i[class*='circle-verified']"
+
+  # --- Anexos: exatamente como o v1 faz (por ÍNDICE, no modal). ---
+  attach_open:
+    - "span[class='attach-file-wrapper attach-file-select']"
+  attach_item:
+    - "div[class='row row-condensed'] div[class='col-md-4']"
+  attach_confirm:
+    - "a[class='btn btn-primary']"
+
+  submit:
+    - "input[value='Enviar orçamento']"
+  # Só aparece quando a proposta foi de fato aceita pelo site.
+  success_marker:
+    - "label[for='project_type_evalbids_worker']"
+
+  # Respostas padrão do formulário. No v1 estavam hard-coded em Python;
+  # agora são configuráveis sem tocar em código.
+  questions:
+    availability_to_start:
+      selector: "input#defaultProjectQuestionsAnswers-question-availability_to_start"
+      answer: "Disponibilidade imediata."
+    delivery_time_needed:
+      selector: "input#defaultProjectQuestionsAnswers-question-delivery_time_needed"
+      answer: "A definir."
+    experience_on_this_type_of_projects:
+      selector: "input#defaultProjectQuestionsAnswers-question-experience_on_this_type_of_projects"
+      answer: >-
+        Mais de 7 anos de experiência criando vídeos e animações, +140 projetos
+        realizados com sucesso na Workana, 4,9 estrelas e centenas de feedbacks
+        positivos de clientes reais.
+    similar_project_example:
+      selector: "input#defaultProjectQuestionsAnswers-question-similar_project_example"
+      answer: "Tenho sim, confira os anexos, o portfólio e meu perfil na plataforma."
+    data_needed_to_start:
+      selector: "input#defaultProjectQuestionsAnswers-question-data_needed_to_start"
+      answer: "Detalhes sobre o projeto."
+    chosen_one_reason:
+      selector: "input#defaultProjectQuestionsAnswers-question-chosen_one_reason"
+      answer: >-
+        Uma experiência considerável, um portfólio de ótima qualidade além de
+        boas recomendações de clientes fazem um candidato ideal.

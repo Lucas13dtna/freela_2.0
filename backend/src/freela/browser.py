@@ -1,0 +1,623 @@
+"""Gerenciamento do navegador.
+
+Três decisões carregam este arquivo, e as três vieram de medição, não de palpite
+(ver `tools/fingerprint_check.py`):
+
+**1. O navegador não mente mais.** A versão anterior usava o Chromium embutido do
+Playwright em modo headless e sobrescrevia o user-agent para dizer "Chrome/131".
+O baseline medido mostrou o resultado: o header `Sec-CH-UA`, enviado em TODA
+requisição, dizia ``"HeadlessChrome";v="149"``. A opção `user_agent=` reescreve a
+string do UA e não toca nos client hints — então o disfarce anunciava, a cada
+requisição, exatamente aquilo que tentava esconder. Agora usamos o **Chrome real
+instalado na máquina**, visível, sem sobrescrever coisa nenhuma. Um navegador que
+não mente não pode ser pego mentindo.
+
+**2. Uma OPERAÇÃO por vez — não uma aba por vez.** Antes, o semáforo de 3
+páginas era global e cego: qualquer coisa podia rodar junto de qualquer coisa, e
+duas chamadas ainda furavam o semáforo abrindo páginas direto no contexto. O
+problema nunca foi haver várias abas — abrir três abas para ler três páginas de
+uma listagem é o que qualquer pessoa faz com Ctrl+clique. O problema era não
+haver dono: um envio de proposta podia acontecer no meio de uma varredura, na
+mesma sessão. Agora todo acesso passa por `session_pages()`, que segura um lock
+por OPERAÇÃO e empresta quantas abas aquela operação precisar.
+
+**3. Desafio para tudo.** O `_blocked_until` é um disjuntor: ao primeiro captcha,
+toda operação seguinte é recusada até o Lucas liberar. Insistir contra um
+bloqueio ativo é o que transforma um captcha em conta suspensa.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+
+from patchright.async_api import (
+    BrowserContext,
+    Page,
+    Playwright,
+    async_playwright,
+)
+
+from freela import config
+
+log = logging.getLogger("freela.browser")
+
+__all__ = [
+    "BrowserBlocked",
+    "BrowserManager",
+    "ManualHold",
+    "async_playwright",
+    "browser",
+    "launch_kwargs",
+]
+
+#: Quanto tempo a automação fica travada depois de um desafio, se o Lucas não
+#: liberar à mão. Não é para "esperar passar" — é um piso de segurança para o
+#: caso de o app ficar aberto sozinho.
+BLOCK_COOLDOWN = timedelta(hours=2)
+
+LOCALE = "pt-BR"
+TIMEZONE = "America/Sao_Paulo"
+
+#: Minimizar sem roubar o foco (`SW_SHOWMINNOACTIVE`).
+#:
+#: A primeira tentativa de "esconder a janela" foi jogá-la para
+#: `--window-position=-32000,-32000`. Não funciona: o Windows PRENDE a janela na
+#: área de trabalho virtual, então ela reaparecia numa borda, mostrando só uma
+#: tirinha. Minimizar é o que uma pessoa faz com uma janela que não quer ver — e
+#: dá certo porque a janela continua existindo, com tamanho e métricas reais.
+_SW_SHOWMINNOACTIVE = 7
+_SW_RESTORE = 9
+
+
+def launch_kwargs(headless: bool = False, offscreen: bool = False) -> dict:
+    """Os argumentos de abertura do navegador, em um lugar só.
+
+    Fica em nível de módulo para que `tools/fingerprint_check.py` meça
+    EXATAMENTE o que a produção usa. Um diagnóstico que monta a própria
+    configuração mede a si mesmo, não o app.
+
+    Sobre o que NÃO está aqui, que é o mais importante:
+
+    - **`user_agent=`** — removido. Era a origem da contradição `Chrome/131` no
+      UA contra `HeadlessChrome/149` no `Sec-CH-UA`. O Chrome real se apresenta
+      sozinho, coerente em todas as camadas.
+    - **`viewport=`** — removido em favor de `no_viewport`. Um viewport sintético
+      descola `innerWidth` das dimensões reais da janela e do `devicePixelRatio`
+      da máquina (o Lucas roda a 125%).
+    - **`--disable-blink-features=AutomationControlled`** — removido. O Patchright
+      já trata isso na origem; passar a flag junto é redundante e, pior, a flag
+      em si é observável.
+    - **playwright-stealth** — removido. Os patches dele são hoje assinaturas
+      conhecidas, e existiam para maquiar um headless. Com Chrome real não há o
+      que maquiar: o baseline mostrava "WebGL por hardware: Intel Iris" só porque
+      o stealth MENTIA na string do vendor, enquanto o render de fato era
+      SwiftShader por software.
+
+    **Por que não voltamos ao headless** (medido em 31/07, não deduzido). Com
+    Chrome real e `--headless=new` boa parte do problema some: o `Sec-CH-UA`
+    fica limpo e o WebGL continua sendo a GPU de verdade. Mas restam sinais:
+
+    - o `User-Agent`, no header HTTP E em `navigator.userAgent`, vira
+      `HeadlessChrome/150`;
+    - `--hide-scrollbars` zera a largura da barra de rolagem;
+    - **`screen` vira 800x600** e `availHeight` fica IGUAL a `screen.height` —
+      isto é, uma área de trabalho do Windows sem barra de tarefas, que não
+      existe. E `devicePixelRatio` cai para 1 (a máquina roda a 125%).
+
+    Os dois primeiros se fecham; o terceiro só parcialmente, e cada correção é
+    mais um override — o mesmo empilhamento de mentiras que produziu o
+    `Chrome/131` contra o `HeadlessChrome/149`. Um navegador que não mente não
+    pode ser pego mentindo; um que mente em cinco lugares precisa acertar nos
+    cinco, para sempre.
+    """
+    return {
+        "user_data_dir": str(config.BROWSER_PROFILE_DIR),
+        # O Chrome REAL da máquina, não o Chromium embutido. É o que faz o
+        # `Sec-CH-UA` dizer "Google Chrome" em vez de "HeadlessChrome".
+        "channel": "chrome",
+        # Existe para o diagnóstico poder MEDIR o headless e comparar. A
+        # produção nunca liga isto — ver o bloco acima.
+        "headless": headless,
+        "no_viewport": True,
+        "locale": LOCALE,
+        "timezone_id": TIMEZONE,
+        "args": ["--no-first-run", "--no-default-browser-check"],
+    }
+
+
+def _pids_do_perfil() -> set[int]:
+    """Os processos Chrome que estão usando o NOSSO perfil.
+
+    Casar pelo diretório de perfil é o que separa o nosso navegador do Chrome
+    pessoal do Lucas — agora que os dois são o mesmo binário, é a ÚNICA coisa
+    que separa. Nunca afrouxar.
+    """
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - dependência declarada
+        return set()
+
+    alvo = str(config.BROWSER_PROFILE_DIR).lower()
+    nossos: set[int] = set()
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if "chrome" not in (proc.info["name"] or "").lower():
+                continue
+            if alvo in " ".join(proc.info["cmdline"] or []).lower():
+                nossos.add(proc.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return nossos
+
+
+def _comandar_janelas_do_perfil(comando: int) -> int:
+    """Aplica um `ShowWindow` às janelas do nosso Chrome. Devolve quantas achou.
+
+    Substitui o `--window-position=-32000,-32000`, que não funcionava: o Windows
+    PRENDE a janela na área de trabalho virtual, então em vez de sumir ela
+    encostava numa borda mostrando só uma tirinha — e continuava na barra de
+    tarefas do mesmo jeito.
+
+    Minimizar não mexe em nada que o site consiga observar: a janela mantém
+    tamanho, `screen`, `devicePixelRatio` e barra de rolagem reais. É o preço
+    zero que o headless não consegue pagar.
+    """
+    if sys.platform != "win32":
+        return 0
+    nossos = _pids_do_perfil()
+    if not nossos:
+        return 0
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    atingidas = 0
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _visitar(hwnd, _lparam):
+        nonlocal atingidas
+        # Só janelas de topo com título: o Chrome cria várias janelas-fantasma
+        # (mensagens, GPU) que não têm nada a ver com o que aparece na tela.
+        if not user32.IsWindowVisible(hwnd) or not user32.GetWindowTextLengthW(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in nossos:
+            user32.ShowWindow(hwnd, comando)
+            atingidas += 1
+        return True
+
+    user32.EnumWindows(_visitar, 0)
+    return atingidas
+
+
+#: Quanto da janela precisa estar visível para a posição salva ser aceitável.
+_MINIMO_VISIVEL_PX = 200
+
+
+def _reparar_posicao_salva() -> bool:
+    """Descarta a posição de janela salva no perfil quando ela é inalcançável.
+
+    O Chrome PERSISTE onde a janela estava (`browser.window_placement` no
+    `Preferences`) e restaura ali na próxima abertura. Isso transformou o
+    `--window-position=-32000,-32000` — que já era ruim — num problema
+    permanente: o Windows grampeou a janela em `left=-1318, right=32`, o Chrome
+    gravou essa posição, e ela passou a ser restaurada a cada início MESMO
+    depois de a flag sair do código. Tirar a causa não desfaz o efeito.
+
+    Roda antes do launch, com o navegador fechado (rodando, o Chrome
+    sobrescreveria). Apagar a chave faz o Chrome escolher uma posição padrão.
+    """
+    prefs = config.BROWSER_PROFILE_DIR / "Default" / "Preferences"
+    if not prefs.exists():
+        return False
+    try:
+        dados = json.loads(prefs.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.debug("não consegui ler as preferências do perfil: %s", exc)
+        return False
+
+    lugar = dados.get("browser", {}).get("window_placement")
+    if not isinstance(lugar, dict):
+        return False
+
+    # Quanto da janela cai dentro da área de trabalho.
+    largura = min(lugar.get("right", 0), lugar.get("work_area_right", 0)) - max(
+        lugar.get("left", 0), lugar.get("work_area_left", 0)
+    )
+    altura = min(lugar.get("bottom", 0), lugar.get("work_area_bottom", 0)) - max(
+        lugar.get("top", 0), lugar.get("work_area_top", 0)
+    )
+    if largura >= _MINIMO_VISIVEL_PX and altura >= _MINIMO_VISIVEL_PX:
+        return False
+
+    del dados["browser"]["window_placement"]
+    try:
+        prefs.write_text(json.dumps(dados), encoding="utf-8")
+    except OSError as exc:
+        log.warning("não consegui corrigir a posição da janela: %s", exc)
+        return False
+    log.info(
+        "posição de janela inalcançável descartada (só %dx%d px ficavam visíveis)",
+        max(0, largura),
+        max(0, altura),
+    )
+    return True
+
+
+def _minimizar_janelas_do_perfil() -> int:
+    return _comandar_janelas_do_perfil(_SW_SHOWMINNOACTIVE)
+
+
+def _restaurar_janelas_do_perfil() -> int:
+    return _comandar_janelas_do_perfil(_SW_RESTORE)
+
+
+class BrowserBlocked(Exception):
+    """Disjuntor aberto: um desafio foi detectado e a automação está parada."""
+
+    def __init__(self, reason: str, until: datetime | None) -> None:
+        self.reason = reason
+        self.until = until
+        super().__init__(
+            f"Automação parada: {reason}. "
+            "Abra a Workana no navegador, resolva o desafio e libere no app."
+        )
+
+
+class ManualHold(Exception):
+    """O Lucas está usando o navegador à mão (login). A automação espera."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "O navegador está em uso manual (login aberto). "
+            "Termine e clique em 'Já fiz login' para liberar a automação."
+        )
+
+
+def _kill_leftover_browsers() -> int:
+    """Mata navegadores que sobraram segurando o lock do NOSSO perfil.
+
+    Por que isto existe: se o backend morre sem fechar o navegador (crash, ou o
+    app sendo morto pelo Gerenciador de Tarefas), o Chrome sobrevive como órfão e
+    continua segurando o lock do perfil. A execução seguinte não consegue usar o
+    perfil e a Workana pede login de novo — mesmo com o `workana_session` intacto
+    no disco. Foi exatamente o bug do "pede login toda vez".
+
+    O caminho normal é o `/shutdown`, que fecha tudo com graça; isto é a rede de
+    segurança. É seguro porque casa pelo NOSSO diretório de perfil, que é
+    exclusivo do app — agora que usamos o Chrome real da máquina, essa é a única
+    coisa que separa o nosso navegador do navegador pessoal do Lucas. Nunca
+    afrouxar este casamento.
+    """
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - psutil é dependência declarada
+        return 0
+
+    alvo = str(config.BROWSER_PROFILE_DIR).lower()
+    mortos = 0
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            nome = (proc.info["name"] or "").lower()
+            if "chrome" not in nome and "headless_shell" not in nome:
+                continue
+            cmdline = " ".join(proc.info["cmdline"] or []).lower()
+            if alvo not in cmdline:
+                continue
+            proc.kill()
+            mortos += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if mortos:
+        log.warning(
+            "%d navegador(es) órfão(s) do perfil foram encerrados — sobra de um "
+            "fechamento sujo anterior",
+            mortos,
+        )
+    return mortos
+
+
+class BrowserManager:
+    """Dono do ciclo de vida do navegador. Uma instância por processo.
+
+    Serializa TODO acesso: `session()` é o único caminho, e ela segura um lock
+    global. Isso não é conservadorismo — é o modelo de uso que a plataforma
+    espera ver. Uma pessoa tem um navegador, uma aba em foco, e faz uma coisa de
+    cada vez.
+    """
+
+    def __init__(self) -> None:
+        self._playwright: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._offscreen: bool = False
+        #: UMA operação de navegador por vez, no app inteiro.
+        self._op_lock = asyncio.Lock()
+        #: Guarda o ciclo de vida (start/stop), separado do lock de operação.
+        self._life_lock = asyncio.Lock()
+        #: A aba, reaproveitada entre operações. Um humano não abre 60 abas.
+        self._tab: Page | None = None
+        #: True enquanto o Lucas está logando à mão.
+        self._manual_hold = False
+        # --- Disjuntor ---
+        self._blocked_until: datetime | None = None
+        self._block_reason: str = ""
+
+    # ------------------------------------------------------------------
+    # Estado
+    # ------------------------------------------------------------------
+
+    @property
+    def is_running(self) -> bool:
+        return self._context is not None
+
+    @property
+    def offscreen(self) -> bool:
+        return self._offscreen
+
+    @property
+    def manual_hold(self) -> bool:
+        return self._manual_hold
+
+    @property
+    def blocked(self) -> bool:
+        if self._blocked_until is None:
+            return False
+        if datetime.now() >= self._blocked_until:
+            # O cooldown venceu sozinho. Não é "liberado com confiança": é só
+            # deixar de recusar, e o próximo desafio trava de novo na hora.
+            self._blocked_until = None
+            self._block_reason = ""
+            return False
+        return True
+
+    @property
+    def block_reason(self) -> str:
+        return self._block_reason if self.blocked else ""
+
+    @property
+    def blocked_until(self) -> datetime | None:
+        return self._blocked_until if self.blocked else None
+
+    # ------------------------------------------------------------------
+    # Disjuntor
+    # ------------------------------------------------------------------
+
+    def block(self, reason: str, cooldown: timedelta = BLOCK_COOLDOWN) -> None:
+        """Abre o disjuntor. Toda `session()` seguinte é recusada."""
+        self._block_reason = reason
+        self._blocked_until = datetime.now() + cooldown
+        log.error("AUTOMAÇÃO BLOQUEADA até %s: %s", self._blocked_until, reason)
+
+    def unblock(self) -> None:
+        """Fecha o disjuntor. Só o Lucas chama isto, depois de resolver."""
+        if self._blocked_until is not None:
+            log.info("automação liberada pelo usuário (estava: %s)", self._block_reason)
+        self._blocked_until = None
+        self._block_reason = ""
+
+    async def screenshot_evidence(self, name: str) -> str | None:
+        """Guarda uma foto da tela no momento do bloqueio.
+
+        Sem isto, "fomos bloqueados" é indepurável: você não sabe se era captcha,
+        manutenção do site ou um seletor que mudou. A foto responde em 2 segundos.
+        """
+        if self._tab is None:
+            return None
+        pasta = config.LOG_DIR / "challenges"
+        pasta.mkdir(parents=True, exist_ok=True)
+        caminho = pasta / f"{datetime.now():%Y%m%d-%H%M%S}-{name}.png"
+        try:
+            await self._tab.screenshot(path=str(caminho), full_page=False)
+        except Exception as exc:  # nunca deixar a evidência derrubar o tratamento
+            log.warning("não consegui salvar a evidência do bloqueio: %s", exc)
+            return None
+        log.warning("evidência do bloqueio salva em %s", caminho)
+        return str(caminho)
+
+    # ------------------------------------------------------------------
+    # Ciclo de vida
+    # ------------------------------------------------------------------
+
+    async def start(self, offscreen: bool = False) -> None:
+        async with self._life_lock:
+            if self._context is not None:
+                return
+            config.ensure_dirs()
+            # Um órfão de uma execução anterior segura o lock do perfil e faz a
+            # Workana pedir login mesmo com a sessão salva. Limpa antes de subir.
+            _kill_leftover_browsers()
+            # Só agora, com o navegador comprovadamente fechado, dá para mexer
+            # nas preferências dele.
+            _reparar_posicao_salva()
+            self._playwright = await async_playwright().start()
+            self._offscreen = offscreen
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                **launch_kwargs()
+            )
+            self._tab = None
+            if offscreen:
+                await self._esconder()
+            log.info("Chrome iniciado (escondido=%s)", offscreen)
+
+    async def _esconder(self) -> None:
+        """Minimiza a janela, depois que ela existe.
+
+        Precisa ser DEPOIS do launch (e não um argumento de linha de comando):
+        a janela só pode ser minimizada quando já tem um handle. A espera curta
+        é porque o Chrome cria a janela alguns milissegundos após o processo
+        responder — sem ela, o `EnumWindows` não acha nada para minimizar.
+        """
+        for _ in range(10):
+            if _minimizar_janelas_do_perfil():
+                return
+            await asyncio.sleep(0.2)
+        log.warning("não consegui minimizar a janela do Chrome")
+
+    async def stop(self) -> None:
+        async with self._life_lock:
+            self._tab = None
+            self._manual_hold = False
+            if self._context is not None:
+                try:
+                    await self._context.close()
+                except Exception as exc:
+                    log.warning("erro ao fechar o contexto: %s", exc)
+                self._context = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
+            log.info("navegador encerrado")
+
+    async def ensure_started(self, offscreen: bool | None = None) -> None:
+        """Garante que o navegador está no ar; inicia se não estiver.
+
+        Rede de segurança: o envio de proposta e o sync de anexos assumem o
+        navegador iniciado, mas ele só sobe numa busca. Se você reabre o app com
+        leads salvos e vai direto mandar a fila, sem isto o `_context` é None e o
+        envio quebra com "navegador não iniciado".
+        """
+        if self._context is None:
+            await self.start(
+                offscreen=self._offscreen if offscreen is None else offscreen
+            )
+
+    async def set_offscreen(self, offscreen: bool) -> None:
+        """Esconde (minimiza) a janela, ou traz de volta.
+
+        Não derruba mais o navegador para alternar. A versão anterior dava
+        `stop()` + `start()` porque a posição da janela era um argumento de
+        linha de comando — e reiniciar o Chrome para mudar onde a janela fica é
+        caro, mexe no lock do perfil e mata páginas em voo. Minimizar é uma
+        chamada ao Windows sobre uma janela que já existe.
+        """
+        async with self._op_lock:
+            if self._offscreen == offscreen and self._context is not None:
+                return
+            self._offscreen = offscreen
+            if self._context is None:
+                return  # vale na próxima vez que o navegador subir
+            if offscreen:
+                await self._esconder()
+            else:
+                _restaurar_janelas_do_perfil()
+
+    # ------------------------------------------------------------------
+    # O único caminho de acesso
+    # ------------------------------------------------------------------
+
+    async def _ensure_tab(self) -> Page:
+        """A aba principal. Reaproveita a que o contexto persistente já abriu."""
+        if self._tab is not None and not self._tab.is_closed():
+            return self._tab
+        assert self._context is not None
+        # `launch_persistent_context` já entrega uma aba (`about:blank`). Abrir
+        # outra deixaria uma órfã aberta para sempre.
+        abertas = [p for p in self._context.pages if not p.is_closed()]
+        self._tab = abertas[0] if abertas else await self._context.new_page()
+        return self._tab
+
+    def _guard(self) -> None:
+        if self.blocked:
+            raise BrowserBlocked(self._block_reason, self._blocked_until)
+        if self._manual_hold:
+            raise ManualHold()
+
+    @asynccontextmanager
+    async def session(self, reason: str) -> AsyncIterator[Page]:
+        """Empresta a aba principal para UMA operação.
+
+        `reason` aparece no log: quando duas operações disputam a vez, saber quem
+        estava segurando é a diferença entre depurar e adivinhar.
+
+        A aba NÃO é fechada no fim — ela é reaproveitada, como a aba de uma
+        pessoa que fica aberta o dia todo.
+        """
+        async with self.session_pages(1, reason) as pages:
+            yield pages[0]
+
+    @asynccontextmanager
+    async def session_pages(self, count: int, reason: str) -> AsyncIterator[list[Page]]:
+        """Empresta N abas para UMA operação. Todo acesso ao navegador passa aqui.
+
+        O lock continua sendo por OPERAÇÃO, não por aba: a busca pode usar três
+        abas ao mesmo tempo, mas enquanto ela roda nada mais toca o navegador —
+        um envio de proposta não vai disputar a sessão no meio de uma varredura.
+        É essa a separação que importa. Abrir três abas para ler três páginas de
+        uma listagem é o que qualquer pessoa faz com Ctrl+clique; o que ninguém
+        faz é preencher um formulário de proposta enquanto pagina a busca.
+
+        A aba principal é reaproveitada e nunca fechada; as extras são
+        temporárias e somem no fim, para não acumular aba órfã.
+        """
+        self._guard()
+
+        async with self._op_lock:
+            # Rechecagem: o bloqueio pode ter sido aberto por quem estava na
+            # frente na fila do lock — que é justamente o caso que importa.
+            self._guard()
+
+            await self.ensure_started()
+            assert self._context is not None
+            log.debug("sessão de navegador (%d aba[s]): %s", count, reason)
+
+            paginas = [await self._ensure_tab()]
+            extras: list[Page] = []
+            try:
+                for _ in range(max(0, count - 1)):
+                    extra = await self._context.new_page()
+                    extras.append(extra)
+                    paginas.append(extra)
+                yield paginas
+            finally:
+                for extra in extras:
+                    try:
+                        await extra.close()
+                    except Exception as exc:  # nunca mascarar o erro original
+                        log.debug("aba extra não fechou: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Uso manual (login)
+    # ------------------------------------------------------------------
+
+    async def begin_manual(self, url: str) -> None:
+        """Entrega o navegador ao Lucas e suspende a automação.
+
+        Antes, `/browser/login` abria uma página nova direto no contexto,
+        furando o semáforo: o login competia com a busca pela mesma sessão.
+        """
+        async with self._op_lock:
+            await self.ensure_started()
+            page = await self._ensure_tab()
+            await page.goto(url, wait_until="domcontentloaded")
+            await page.bring_to_front()
+            # Se a janela estava minimizada, `bring_to_front` traz a ABA para a
+            # frente mas não desminimiza a JANELA — o Lucas ficaria olhando para
+            # nada, esperando um login que está escondido na barra de tarefas.
+            _restaurar_janelas_do_perfil()
+            self._manual_hold = True
+        log.info("navegador em uso manual: %s", url)
+
+    def end_manual(self) -> None:
+        """Devolve o navegador à automação — e reesconde, se era para estar."""
+        self._manual_hold = False
+        if self._offscreen:
+            _minimizar_janelas_do_perfil()
+        log.info("uso manual encerrado; automação liberada")
+
+    async def is_logged_in(self, url: str, logged_out_marker: str) -> bool:
+        """Heurística de login: procura um marcador que só aparece deslogado."""
+        async with self.session("checagem de login") as page:
+            await page.goto(url, wait_until="domcontentloaded")
+            return await page.locator(logged_out_marker).count() == 0
+
+
+#: Instância única usada pelo app.
+browser = BrowserManager()

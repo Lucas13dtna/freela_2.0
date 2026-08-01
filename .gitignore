@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Banco local (os dados reais vivem em AppData, não no repositório)
+*.db
+*.db-journal
+
+# Flutter
+app/build/
+app/.dart_tool/
+app/.flutter-plugins*
+app/windows/flutter/ephemeral/
+
+# Logs e saídas de depuração.
+#
+# `app/.gitignore` já ignorava `*.log` dentro de app/, e a raiz não — por isso
+# `backend/api.log` (um log de sessão do uvicorn, com caminho de máquina dentro)
+# entrou no index e `app/run.log` não. A assimetria era o bug.
+*.log
+backend/stealth_out.txt
+
+# Empacotamento (PyInstaller + flutter build)
+dist/
+backend/build/
+*.spec
+
+# Editores
+.idea/
+.vscode/
+*.iml
+
+# Segredos — a chave da Anthropic nunca entra no repositório
+.env

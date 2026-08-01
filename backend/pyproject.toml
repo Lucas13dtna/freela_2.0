@@ -1,0 +1,59 @@
+[project]
+name = "freela-backend"
+version = "2.0.0"
+description = "Freela Copilot 2.0 — backend de automação e analytics para plataformas freelancer"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Lucas Lopes" }]
+
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlmodel>=0.0.22",
+    "alembic>=1.14",
+    # Patchright é um fork drop-in do Playwright que corrige, na origem, os
+    # vazamentos de CDP e as flags que denunciam automação — coisas que nenhuma
+    # opção de linha de comando resolve. Substituiu playwright + playwright-stealth:
+    # o stealth existia para maquiar um headless, e nós deixamos de usar headless.
+    # Pinado na mesma linha do Playwright que ele acompanha.
+    "patchright==1.61.*",
+    "apscheduler>=3.10",
+    "pyyaml>=6.0",
+    "python-dateutil>=2.9",
+    "anthropic>=0.40",
+    "httpx>=0.28",
+    # Para achar e matar navegadores órfãos que sobraram segurando o lock do
+    # NOSSO perfil (ver browser._kill_leftover_browsers).
+    "psutil>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/freela"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    # Sobem o Chrome REAL da máquina e vão à rede. Ficam de fora da suíte
+    # normal: `pytest -m slow` para rodá-los.
+    "slow: testes que sobem o navegador de verdade",
+]
+addopts = "-m 'not slow'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

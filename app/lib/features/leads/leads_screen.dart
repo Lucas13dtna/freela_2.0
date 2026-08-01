@@ -1,0 +1,369 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/api.dart';
+import '../../core/providers.dart';
+import '../../core/theme.dart';
+import 'enqueue_dialog.dart';
+import 'lead_card.dart';
+
+class LeadsScreen extends ConsumerWidget {
+  const LeadsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final leads = ref.watch(leadsProvider);
+    final minScore = ref.watch(minScoreFilterProvider);
+
+    // Quais leads já viraram proposta. Vem da FILA, não do lead: `QueueItemOut`
+    // já traz o `lead_id`, então cruzar as duas listas aqui evita uma consulta
+    // por lead no backend.
+    //
+    // E resolve de graça o "restaurar o botão se sair da fila": o backend só
+    // devolve na fila o que está em queued/sending/failed, então uma proposta
+    // cancelada some daqui sozinha. O evento `queue_changed` já invalida os dois
+    // providers (ver core/providers.dart), então isso acompanha ao vivo.
+    final naFila = {
+      for (final item in ref.watch(queueProvider).value?.items ?? const [])
+        item.leadId: item.status,
+    };
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _Toolbar(minScore: minScore),
+        const SizedBox(height: 12),
+        Expanded(
+          child: leads.when(
+            loading: () => const _Busy(),
+            error: (e, _) => e is NotLoggedInException
+                ? _LoginExpired(error: e)
+                : _Error(message: '$e'),
+            data: (all) {
+              // Filtro de score aplicado AQUI, na tela — instantâneo, sem
+              // re-buscar no backend (era o que fazia o slider piscar).
+              final list = all.where((l) => l.score >= minScore).toList();
+              if (all.isEmpty) return const _Empty();
+              if (list.isEmpty) return _NoneAboveScore(minScore: minScore);
+              return ListView.builder(
+                padding: const EdgeInsets.only(right: 8, bottom: 20),
+                itemCount: list.length,
+                itemBuilder: (_, i) {
+                  final lead = list[i];
+                  return LeadCard(
+                    lead: lead,
+                    queueStatus: naFila[lead.id],
+                    onDismiss: () =>
+                        ref.read(leadsProvider.notifier).dismiss(lead.id),
+                    onEnqueue: () => showDialog<void>(
+                      context: context,
+                      builder: (_) => EnqueueDialog(lead: lead),
+                    ),
+                    onOpenQueue: () =>
+                        ref.read(navIndexProvider.notifier).set(1),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Toolbar extends ConsumerWidget {
+  final int minScore;
+  const _Toolbar({required this.minScore});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final busy = ref.watch(leadsProvider).isLoading;
+
+    // Wrap, não Row: numa janela estreita (o mínimo é 900 lógicos, e numa tela
+    // 1080p a 125% sobram ~1229) esta barra estourava em ~90px, com a tarja
+    // amarela de overflow por cima do botão de repontuar.
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        FilledButton.icon(
+          onPressed: busy
+              ? null
+              : () => ref.read(leadsProvider.notifier).search(),
+          icon: busy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.refresh, size: 18),
+          label: Text(busy ? 'Buscando...' : 'Buscar na Workana'),
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(width: 8),
+            const Text(
+              'Score mínimo',
+              style: TextStyle(color: AppColors.textMuted),
+            ),
+            SizedBox(
+              width: 150,
+              child: Slider(
+                value: minScore.toDouble(),
+                max: 100,
+                divisions: 20,
+                label: '$minScore',
+                onChanged: (v) =>
+                    ref.read(minScoreFilterProvider.notifier).set(v.round()),
+              ),
+            ),
+            Text(
+              '$minScore',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+        // Navegador visível: para depurar (ver o que a automação faz) e para
+        // fazer login. O login sobrevive à troca — o perfil é persistente.
+        const _BrowserToggle(),
+        TextButton.icon(
+          onPressed: () => ref.read(leadsProvider.notifier).rescore(),
+          icon: const Icon(Icons.calculate_outlined, size: 18),
+          label: const Text('Repontuar'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BrowserToggle extends ConsumerWidget {
+  const _BrowserToggle();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(statusProvider).value;
+    final foraDaTela = status?.browserOffscreen ?? false;
+
+    return TextButton.icon(
+      onPressed: () async {
+        await ref.read(apiProvider).setOffscreen(!foraDaTela);
+        ref.invalidate(statusProvider);
+      },
+      icon: Icon(
+        foraDaTela ? Icons.visibility_off : Icons.visibility,
+        size: 18,
+      ),
+      label: Text(foraDaTela ? 'Janela escondida' : 'Janela visível'),
+      style: TextButton.styleFrom(
+        foregroundColor: foraDaTela ? AppColors.textMuted : AppColors.highlight,
+      ),
+    );
+  }
+}
+
+/// Sessão expirada.
+///
+/// O v1 falharia em silêncio aqui: o parser não acharia nenhum card na página
+/// de login e a busca terminaria "com sucesso", trazendo zero projetos. Você
+/// concluiria que não há trabalho — quando na verdade só precisa logar de novo.
+class _LoginExpired extends ConsumerStatefulWidget {
+  final NotLoggedInException error;
+  const _LoginExpired({required this.error});
+
+  @override
+  ConsumerState<_LoginExpired> createState() => _LoginExpiredState();
+}
+
+class _LoginExpiredState extends ConsumerState<_LoginExpired> {
+  bool _abrindo = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: AppCard(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.lock_outline,
+                size: 44,
+                color: AppColors.warning,
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'Sua sessão na ${widget.error.platform} expirou',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'O app vai abrir o navegador para você entrar. Sua senha é digitada '
+                'no site da plataforma — o app nunca a vê nem a guarda.\n\n'
+                'Depois de logar, volte aqui e busque de novo. O login fica salvo.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: AppColors.textMuted, height: 1.5),
+              ),
+              const SizedBox(height: 22),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _abrindo
+                        ? null
+                        : () async {
+                            setState(() => _abrindo = true);
+                            await ref.read(apiProvider).openLogin();
+                            ref.invalidate(statusProvider);
+                            if (mounted) setState(() => _abrindo = false);
+                          },
+                    icon: _abrindo
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.open_in_browser, size: 18),
+                    label: const Text('Abrir navegador para logar'),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton(
+                    onPressed: () => ref.read(leadsProvider.notifier).search(),
+                    child: const Text('Já logei, buscar'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Busy extends StatelessWidget {
+  const _Busy();
+  @override
+  Widget build(BuildContext context) => const Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        CircularProgressIndicator(),
+        SizedBox(height: 16),
+        Text(
+          'Lendo a Workana...',
+          style: TextStyle(color: AppColors.textMuted),
+        ),
+        SizedBox(height: 4),
+        Text(
+          'As páginas são abertas em paralelo.',
+          style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+        ),
+      ],
+    ),
+  );
+}
+
+class _NoneAboveScore extends StatelessWidget {
+  final int minScore;
+  const _NoneAboveScore({required this.minScore});
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(
+          Icons.filter_alt_off_outlined,
+          size: 44,
+          color: AppColors.textMuted,
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Nenhum lead com score ≥ $minScore.',
+          style: const TextStyle(fontSize: 15, color: AppColors.textMuted),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Abaixe o score mínimo para ver mais.',
+          style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+        ),
+      ],
+    ),
+  );
+}
+
+class _Empty extends StatelessWidget {
+  const _Empty();
+  @override
+  Widget build(BuildContext context) => const Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.inbox_outlined, size: 48, color: AppColors.textMuted),
+        SizedBox(height: 12),
+        Text(
+          'Nenhum lead por aqui.',
+          style: TextStyle(fontSize: 16, color: AppColors.textMuted),
+        ),
+        SizedBox(height: 4),
+        Text(
+          'Clique em "Buscar na Workana" para procurar projetos.',
+          style: TextStyle(color: AppColors.textMuted),
+        ),
+      ],
+    ),
+  );
+}
+
+/// O v1 mostrava "Fail to Update Projects" e pronto. Aqui o erro diz o que houve.
+class _Error extends StatelessWidget {
+  final String message;
+  const _Error({required this.message});
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 520),
+      child: AppCard(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, size: 40, color: AppColors.danger),
+            const SizedBox(height: 12),
+            const Text(
+              'A busca falhou',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.textMuted),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Se a Workana mudou o layout, o parser para de achar projetos. '
+              'Nesse caso, rode os testes do backend — eles apontam o seletor quebrado.',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}

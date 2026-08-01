@@ -1,0 +1,286 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../core/providers.dart';
+import '../../core/theme.dart';
+import '../../models/queue_item.dart';
+import 'sent_section.dart';
+
+/// A fila de propostas.
+///
+/// Você triaga os leads e enfileira com o preço que definiu. Aqui a fila escoa —
+/// uma proposta a cada 30 segundos — enquanto você faz outra coisa.
+class QueueScreen extends ConsumerWidget {
+  const QueueScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final fila = ref.watch(queueProvider);
+
+    return fila.when(
+      loading: () => const Center(child: CircularProgressIndicator()),
+      error: (e, _) => Center(child: Text('Erro ao ler a fila: $e')),
+      data: (q) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _Toolbar(state: q),
+          const SizedBox(height: 14),
+          Expanded(
+            // Uma rolagem só para a fila e para as propostas no ar: são o
+            // mesmo assunto em dois momentos — a caminho e já lá fora.
+            child: ListView(
+              padding: const EdgeInsets.only(right: 8, bottom: 20),
+              children: [
+                if (q.items.isEmpty)
+                  const _Empty()
+                else
+                  for (final item in q.items) _Item(item: item),
+                const SizedBox(height: 22),
+                const SentSection(),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Toolbar extends ConsumerWidget {
+  final QueueState state;
+  const _Toolbar({required this.state});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final n = ref.read(queueProvider.notifier);
+    // maxPerDay <= 0 significa SEM TETO — nunca bloqueia por limite diário.
+    final semTeto = state.maxPerDay <= 0;
+    final atingiuTeto = !semTeto && state.sentToday >= state.maxPerDay;
+
+    return Row(
+      children: [
+        if (state.draining)
+          // O botão de pânico. Para a fila na hora.
+          FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+            onPressed: n.stop,
+            icon: const Icon(Icons.stop_rounded, size: 20),
+            label: const Text('Parar fila'),
+          )
+        else
+          FilledButton.icon(
+            onPressed: (state.pending == 0 || atingiuTeto) ? null : n.drain,
+            icon: const Icon(Icons.send_rounded, size: 18),
+            label: Text('Enviar fila (${state.pending})'),
+          ),
+        const SizedBox(width: 16),
+        if (state.draining)
+          const Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              SizedBox(width: 8),
+              Text(
+                'Enviando, uma a cada 30s...',
+                style: TextStyle(color: AppColors.textMuted, fontSize: 13),
+              ),
+            ],
+          )
+        else if (atingiuTeto)
+          const Text(
+            'Teto diário atingido. A fila volta amanhã.',
+            style: TextStyle(color: AppColors.warning, fontSize: 13),
+          ),
+        const Spacer(),
+        if (state.failed > 0) ...[
+          Icon(Icons.error_outline, size: 16, color: AppColors.danger),
+          const SizedBox(width: 6),
+          Text(
+            '${state.failed} ${state.failed == 1 ? 'falhou' : 'falharam'}',
+            style: const TextStyle(color: AppColors.danger, fontSize: 13),
+          ),
+          const SizedBox(width: 20),
+        ],
+        Text(
+          semTeto
+              ? 'Enviadas hoje: ${state.sentToday}'
+              : 'Enviadas hoje: ${state.sentToday}/${state.maxPerDay}',
+          style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
+        ),
+      ],
+    );
+  }
+}
+
+class _Item extends ConsumerWidget {
+  final QueueItem item;
+  const _Item({required this.item});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final n = ref.read(queueProvider.notifier);
+
+    final (cor, rotulo, icone) = switch (item.status) {
+      'sending' => (AppColors.primary, 'Enviando', Icons.upload_rounded),
+      'failed' => (AppColors.danger, 'Falhou', Icons.error_outline),
+      _ => (AppColors.textMuted, 'Na fila', Icons.schedule),
+    };
+
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      radius: 10,
+      accent: cor,
+      accentWidth: 4,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icone, size: 16, color: cor),
+              const SizedBox(width: 8),
+              Text(
+                rotulo,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: cor,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: AppColors.success.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  'R\$ ${item.bidAmount.toStringAsFixed(0)}',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.success,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                'score ${item.scoreAtSend}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textMuted,
+                ),
+              ),
+              if (item.isAuto) ...[
+                const SizedBox(width: 10),
+                const Text(
+                  '· enfileirado pelo app',
+                  style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+                ),
+              ],
+              const Spacer(),
+              if (item.isFailed)
+                TextButton.icon(
+                  onPressed: () => n.retry(item.id),
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Tentar de novo'),
+                ),
+              if (!item.isSending)
+                IconButton(
+                  tooltip: 'Remover da fila',
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () => n.cancel(item.id),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          InkWell(
+            onTap: () => launchUrl(Uri.parse(item.leadUrl)),
+            child: Text(
+              item.leadTitle,
+              style: const TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+
+          // A CAUSA REAL da falha. O v1 mostrava só "Proposal Failed." e
+          // engolia o motivo — você nunca sabia se era a Workana, o seletor,
+          // ou a sua conexão.
+          if (item.isFailed && item.error != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.danger.withValues(alpha: 0.06),
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: SelectableText(
+                item.error!,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  height: 1.4,
+                  color: AppColors.danger,
+                ),
+              ),
+            ),
+            if (item.attempts > 1)
+              Padding(
+                padding: const EdgeInsets.only(top: 5),
+                child: Text(
+                  '${item.attempts} tentativas',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _Empty extends ConsumerWidget {
+  const _Empty();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 28),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(
+          Icons.playlist_add_check,
+          size: 48,
+          color: AppColors.textMuted,
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'A fila está vazia.',
+          style: TextStyle(fontSize: 16, color: AppColors.textMuted),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Vá em Leads, defina o preço de cada proposta e enfileire.\n'
+          'Depois volte aqui e mande todas de uma vez.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: AppColors.textMuted, height: 1.5),
+        ),
+        const SizedBox(height: 18),
+        OutlinedButton.icon(
+          onPressed: () => ref.read(navIndexProvider.notifier).set(0),
+          icon: const Icon(Icons.bolt, size: 18),
+          label: const Text('Ir para os leads'),
+        ),
+      ],
+    ),
+  );
+}

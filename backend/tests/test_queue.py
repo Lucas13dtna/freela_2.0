@@ -1,0 +1,252 @@
+"""Testes da fila de propostas.
+
+A fila é o centro do app: você triaga rápido definindo o preço, e ela escoa
+sozinha. Estes testes protegem as três invariantes que o v1 não tinha:
+
+1. Nunca envia duas vezes.
+2. Falha é um ESTADO com a causa real — não um sumiço silencioso.
+3. Dá para cancelar e tentar de novo.
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlmodel import Session, SQLModel, create_engine
+
+from freela.db.models import Lead, Platform, ProposalStatus, SentMode
+from freela.services import queue as q
+
+
+@pytest.fixture
+def session():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as s:
+        s.add(Platform(name="workana", fee_percent=20.0))
+        s.commit()
+        yield s
+
+
+@pytest.fixture
+def lead(session):
+    lead = Lead(
+        platform_id=1,
+        external_id="video-explicativo-saas",
+        title="Vídeo explicativo para SaaS",
+        description="Somos uma plataforma B2B.",
+        url="https://www.workana.com/job/video-explicativo-saas",
+        author="Marcelo T.",
+        score=82,
+        bids_count=3,
+    )
+    session.add(lead)
+    session.commit()
+    session.refresh(lead)
+    return lead
+
+
+class TestEnfileirar:
+    def test_enfileira_com_o_preco_que_voce_definiu(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="Olá Marcelo")
+        assert p.status == ProposalStatus.QUEUED
+        assert p.bid_amount == 1500.0
+        assert p.sent_mode == SentMode.MANUAL
+
+    def test_congela_o_score_no_momento_do_enfileiramento(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=900.0, message="oi")
+        assert p.score_at_send == 82
+
+    def test_lead_inexistente_da_erro_claro(self, session):
+        with pytest.raises(LookupError):
+            q.enqueue(session, 999, bid_amount=500.0, message="oi")
+
+
+class TestNuncaEnviaDuasVezes:
+    """A invariante mais importante. Uma proposta duplicada queima conexão e
+    fica ridícula para o cliente."""
+
+    def test_nao_enfileira_o_mesmo_lead_duas_vezes(self, session, lead):
+        q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        with pytest.raises(q.Enqueued):
+            q.enqueue(session, lead.id, bid_amount=1200.0, message="oi de novo")
+
+    def test_nao_enfileira_lead_que_ja_recebeu_proposta(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.SENT
+        session.add(p)
+        session.commit()
+
+        with pytest.raises(q.Enqueued, match="já enviou"):
+            q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+
+    def test_pode_reenfileirar_apos_cancelar(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        q.cancel(session, p.id)
+        # Cancelou: agora pode enfileirar de novo, com outro preço.
+        novo = q.enqueue(session, lead.id, bid_amount=800.0, message="oi")
+        assert novo.bid_amount == 800.0
+
+
+class TestFalhaEUmEstado:
+    """O v1 mostrava 'Proposal Failed.' e engolia a causa. Nunca mais."""
+
+    def test_proposta_falha_guarda_o_erro_real(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.FAILED
+        p.error = "TimeoutError: o botão de envio não apareceu em 30s"
+        session.add(p)
+        session.commit()
+
+        fila = q.queued(session)
+        falha = next(x for x in fila if x.status == ProposalStatus.FAILED)
+        assert "TimeoutError" in falha.error
+
+    def test_retry_devolve_para_a_fila_e_limpa_o_erro(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.FAILED
+        p.error = "algo quebrou"
+        session.add(p)
+        session.commit()
+
+        de_volta = q.retry(session, p.id)
+        assert de_volta.status == ProposalStatus.QUEUED
+        assert de_volta.error is None
+
+    def test_retry_so_funciona_em_proposta_falha(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        assert q.retry(session, p.id) is None  # está QUEUED, não FAILED
+
+    def test_falha_continua_visivel_na_fila(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.FAILED
+        session.add(p)
+        session.commit()
+        # Uma falha não pode sumir da tela: é ela que te avisa que algo quebrou.
+        assert any(x.id == p.id for x in q.queued(session))
+
+
+class TestCancelar:
+    def test_cancela_item_da_fila(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        cancelado = q.cancel(session, p.id)
+        assert cancelado.status == ProposalStatus.CANCELLED
+        assert not any(x.id == p.id for x in q.queued(session))
+
+    def test_nao_cancela_proposta_ja_enviada(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.SENT
+        session.add(p)
+        session.commit()
+        assert q.cancel(session, p.id) is None
+
+
+class TestTetoDiario:
+    def test_conta_enviadas_hoje(self, session, lead):
+        from datetime import datetime
+
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        assert q.sent_today(session) == 0
+
+        p.status = ProposalStatus.SENT
+        p.sent_at = datetime.now()
+        session.add(p)
+        session.commit()
+        assert q.sent_today(session) == 1
+
+    def test_enviada_ontem_nao_conta_hoje(self, session, lead):
+        from datetime import datetime, timedelta
+
+        p = q.enqueue(session, lead.id, bid_amount=1500.0, message="oi")
+        p.status = ProposalStatus.SENT
+        p.sent_at = datetime.now() - timedelta(days=1)
+        session.add(p)
+        session.commit()
+        assert q.sent_today(session) == 0
+
+
+class TestOrdem:
+    def test_a_fila_escoa_na_ordem_em_que_foi_enfileirada(self, session):
+        for i in range(3):
+            lead = Lead(
+                platform_id=1,
+                external_id=f"projeto-{i}",
+                title=f"Projeto {i}",
+                url=f"https://www.workana.com/job/projeto-{i}",
+                score=50 + i,
+            )
+            session.add(lead)
+            session.commit()
+            session.refresh(lead)
+            q.enqueue(session, lead.id, bid_amount=500.0, message="oi")
+
+        titulos = [
+            session.get(Lead, p.lead_id).title for p in q.queued(session)
+        ]
+        assert titulos == ["Projeto 0", "Projeto 1", "Projeto 2"]
+
+
+class TestRitmo:
+    """O ritmo de escoamento.
+
+    A versão anterior mandava uma proposta a cada 30 segundos CRAVADOS
+    (`asyncio.wait_for(..., timeout=30)`), sem teto. Nenhum disfarce de
+    navegador sobrevive a um evento perfeitamente periódico: a regularidade é,
+    ela própria, a assinatura.
+    """
+
+    def _ritmo(self, **kw) -> q.Pacing:
+        base = dict(
+            intervalo_min=180.0,
+            intervalo_max=480.0,
+            teto_diario=15,
+            pausa_longa_a_cada=5,
+        )
+        base.update(kw)
+        return q.Pacing(**base)  # type: ignore[arg-type]
+
+    def test_o_intervalo_e_sorteado_nunca_constante(self):
+        ritmo = self._ritmo()
+        amostras = [ritmo.proximo_intervalo() for _ in range(50)]
+
+        assert len(set(amostras)) > 40, "os intervalos estão se repetindo"
+        assert all(180 <= x <= 480 for x in amostras)
+
+    def test_o_intervalo_respeita_a_faixa_configurada(self):
+        ritmo = self._ritmo(intervalo_min=10.0, intervalo_max=12.0)
+        assert all(10 <= ritmo.proximo_intervalo() <= 12 for _ in range(20))
+
+    def test_faixa_invertida_nao_quebra(self, session):
+        """Se o Lucas digitar mínimo > máximo, o app não pode explodir —
+        e, na dúvida, tem que ficar MAIS lento, nunca mais rápido."""
+        from freela.db.session import set_setting
+
+        set_setting(session, "queue_interval_min_seconds", 300)
+        set_setting(session, "queue_interval_max_seconds", 60)
+        session.commit()
+
+        ritmo = q.Pacing.load(session)
+        assert ritmo.intervalo_max >= ritmo.intervalo_min
+        assert ritmo.proximo_intervalo() >= 300
+
+
+class TestSemJanelaDeHorario:
+    """A hora do dia não segura mais a fila.
+
+    Houve aqui uma janela de horário (8h-20h). Saiu a pedido do Lucas: o que
+    entra na fila é para ser enviado, e um freio que a segura pela metade até o
+    dia seguinte contraria a única promessa dela. Este teste existe para que a
+    janela não volte por acidente — e para deixar registrado quais freios
+    sobraram.
+    """
+
+    def test_pacing_nao_tem_mais_janela_de_horario(self):
+        campos = set(q.Pacing.__dataclass_fields__)
+        assert "hora_inicio" not in campos
+        assert "hora_fim" not in campos
+        assert not hasattr(q.Pacing, "dentro_da_janela")
+
+    def test_os_freios_que_sobraram(self, session):
+        ritmo = q.Pacing.load(session)
+        assert ritmo.intervalo_min > 0  # intervalo sorteado
+        assert ritmo.pausa_longa_a_cada > 0  # pausa longa periódica
+        assert ritmo.teto_diario > 0  # teto diário
