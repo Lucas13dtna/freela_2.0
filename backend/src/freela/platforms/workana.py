@@ -42,6 +42,16 @@ from freela.services import humanize
 
 log = logging.getLogger("freela.workana")
 
+#: Quanto esperar o token depois de a automação marcar o checkbox. O Turnstile
+#: costuma responder em 1-3s; a folga é para o desafio interativo, que às vezes
+#: pede uma segunda etapa.
+TURNSTILE_AUTO_SECONDS = 20
+
+#: Quanto esperar o Lucas marcar à mão, depois de a automação não conseguir.
+#: Generoso de propósito: a alternativa a esperar é parar o app inteiro, que
+#: custa muito mais do que a sessão ficar presa alguns minutos.
+TURNSTILE_MANUAL_SECONDS = 180
+
 
 async def _first_match(scope: Page | Locator, chain: list[str]) -> Locator | None:
     """Tenta cada seletor da cadeia e devolve o primeiro que casar."""
@@ -69,7 +79,12 @@ class WorkanaAdapter:
     # Detecção de bloqueio — a checagem que faltava
     # ------------------------------------------------------------------
 
-    async def _check_challenge(self, page: Page, response: Response | None = None) -> None:
+    async def _check_challenge(
+        self,
+        page: Page,
+        response: Response | None = None,
+        embedded_ok: bool = False,
+    ) -> None:
         """Levanta `ChallengeDetected` se a página for um desafio.
 
         Três camadas, da mais barata para a mais cara:
@@ -82,6 +97,14 @@ class WorkanaAdapter:
 
         Deliberadamente sensível: um falso positivo custa uma pausa; um falso
         negativo custa a conta.
+
+        `embedded_ok=True` desconsidera os `meta.embedded_markers` — hoje só o
+        Turnstile. Vale EXCLUSIVAMENTE no formulário de proposta, onde desde
+        12/08/2026 o widget não é bloqueio: é campo obrigatório, que
+        `_ensure_turnstile` marca e o envio segue. Sem esta exceção, o marcador
+        de Turnstile abre o disjuntor e para o app inteiro a cada proposta que
+        vier com widget — um bloqueio geral por causa de um checkbox. Fora do
+        formulário, um Turnstile continua sendo desafio de verdade.
         """
         if response is not None:
             ruins = self.sel.get("meta", "challenge_statuses", default=[])
@@ -90,7 +113,12 @@ class WorkanaAdapter:
                     "Workana", f"HTTP {response.status}", page.url
                 )
 
-        for css in self.sel.get("meta", "challenge_markers", default=[]):
+        marcadores = list(self.sel.get("meta", "challenge_markers", default=[]))
+        if embedded_ok:
+            embutidos = set(self.sel.get("meta", "embedded_markers", default=[]))
+            marcadores = [m for m in marcadores if m not in embutidos]
+
+        for css in marcadores:
             try:
                 if await page.locator(css).count() > 0:
                     raise ChallengeDetected("Workana", f"seletor {css}", page.url)
@@ -110,10 +138,10 @@ class WorkanaAdapter:
             if parsing.fold(frase) in corpo:
                 raise ChallengeDetected("Workana", f"texto {frase!r}", page.url)
 
-    async def _goto(self, page: Page, url: str) -> None:
+    async def _goto(self, page: Page, url: str, embedded_ok: bool = False) -> None:
         """A única forma de navegar. Navega, checa bloqueio, respira."""
         response = await page.goto(url, wait_until="domcontentloaded")
-        await self._check_challenge(page, response)
+        await self._check_challenge(page, response, embedded_ok=embedded_ok)
         await humanize.dwell(page)
 
     # ------------------------------------------------------------------
@@ -216,8 +244,10 @@ class WorkanaAdapter:
             await asyncio.sleep(atraso)
         await self._goto(page, self.search_url(filters, page_number))
         await self._wait_for_content(page)
-        # Rolar não é só disfarce: a listagem é um app Vue e parte dela só se
-        # materializa quando entra na viewport.
+        # Rolar aqui é SÓ disfarce — não muda o que o parser enxerga. Medido em
+        # 04/08/2026: terminada a renderização do Vue, os 22 cards da página já
+        # estão todos no DOM, e `parse_listing` extrai os 22 sem rolagem nenhuma.
+        # Quem limita a varredura é `search_pages`, não isto.
         await humanize.human_scroll(page)
         return await self.parse_listing(page)
 
@@ -432,7 +462,9 @@ class WorkanaAdapter:
 
     async def _fill_proposal(self, page: Page, draft: ProposalDraft) -> None:
         form_url = self._form_url(draft.lead_url)
-        await self._goto(page, form_url)
+        # `embedded_ok`: aqui dentro o Turnstile é campo do formulário, não
+        # bloqueio — quem cuida dele é `_ensure_turnstile`, no envio.
+        await self._goto(page, form_url, embedded_ok=True)
 
         # O formulário da Workana é renderizado por JavaScript. O v1 dava um
         # `time.sleep(1)` cego aqui; nós esperamos o campo de valor EXISTIR — se
@@ -444,7 +476,7 @@ class WorkanaAdapter:
         except Exception:
             # Mesma lógica da listagem: o formulário não aparecer pode ser um
             # desafio, não uma página lenta.
-            await self._check_challenge(page)
+            await self._check_challenge(page, embedded_ok=True)
             log.warning("o formulário de proposta não renderizou: %s", form_url)
             raise
 
@@ -673,29 +705,183 @@ class WorkanaAdapter:
             await humanize.human_click(confirm)
             await page.wait_for_timeout(500)
 
+    async def _turnstile_token(self, page: Page) -> str:
+        """O token que a Cloudflare depositou no campo escondido.
+
+        É a ÚNICA prova de que o desafio foi resolvido. Checkbox com aparência
+        de marcado e token vazio é desafio NÃO resolvido — e é o token, não o
+        visual, que a Workana valida no servidor.
+        """
+        campo = await _first_match(
+            page, self.sel.chain("proposal", "turnstile", "token_field")
+        )
+        if campo is None:
+            return ""
+        try:
+            return await campo.input_value(timeout=2000)
+        except Exception:
+            return ""
+
+    async def _ensure_turnstile(self, page: Page) -> None:
+        """Garante o token do Turnstile ANTES de enviar. Chama o Lucas se falhar.
+
+        Desde 12/08/2026 a Workana põe um Turnstile dentro do formulário de
+        proposta, de forma intermitente (a Cloudflare decide por score de risco:
+        de duas propostas seguidas, a primeira veio sem widget e a segunda com).
+        Antes disto, o `_submit` clicava em "Enviar orçamento" com o campo
+        vazio, a Workana respondia "preencha o CAPTCHA e tente novamente", o
+        formulário ficava na tela, e os 20s de espera estouravam — o que era
+        lido como bloqueio e parava o app INTEIRO. Uma proposta que só precisava
+        de um clique derrubava a fila toda.
+
+        A escada, do barato para o caro:
+
+        1. **Sem widget** — o caso comum. Não faz nada.
+        2. **Token já preenchido** — o modo invisível resolve sozinho. Segue.
+        3. **Marca o checkbox** dentro do iframe da Cloudflare e espera o token.
+        4. **Chama o Lucas**: desminimiza a janela, avisa no bus e espera ele
+           marcar à mão. Só depois de ele não aparecer é que isto vira bloqueio.
+
+        O passo 4 não pode usar `browser.begin_manual`: aquele pega o `_op_lock`,
+        que ESTA operação já está segurando — travaria em si mesmo. Por isso
+        `show_window()`, que mexe na janela sem mexer no lock.
+        """
+        if await self._turnstile_token(page):
+            return
+        campo = await _first_match(
+            page, self.sel.chain("proposal", "turnstile", "token_field")
+        )
+        if campo is None:
+            return  # sem widget nesta proposta
+
+        log.info("turnstile presente no formulário — marcando")
+
+        alvo = self.sel.get("proposal", "turnstile", "frame_url_contains")
+        frame = next((f for f in page.frames if alvo in (f.url or "")), None)
+        if frame is not None:
+            for css in self.sel.chain("proposal", "turnstile", "checkbox"):
+                caixa = frame.locator(css).first
+                try:
+                    await caixa.wait_for(state="visible", timeout=5000)
+                    await humanize.human_click(caixa)
+                    break
+                except Exception as exc:
+                    log.debug("checkbox %s não clicável: %s", css, exc)
+
+        if await self._aguardar_token(page, TURNSTILE_AUTO_SECONDS):
+            log.info("turnstile resolvido pela automação")
+            return
+
+        # Não saiu sozinho. A pessoa resolve — é literalmente um clique — e a
+        # proposta segue viva, em vez de virar um bloqueio geral do app.
+        browser.show_window()
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        await bus.log(
+            "A Workana pediu o CAPTCHA nesta proposta e eu não consegui marcar. "
+            "A janela do navegador está aberta: marque 'Confirme que é humano' "
+            f"e eu sigo sozinho (aguardo {TURNSTILE_MANUAL_SECONDS // 60} min).",
+            level="warn",
+        )
+        try:
+            if await self._aguardar_token(page, TURNSTILE_MANUAL_SECONDS):
+                log.info("turnstile resolvido à mão pelo Lucas")
+                await bus.log("CAPTCHA resolvido. Seguindo com o envio.")
+                return
+        finally:
+            browser.rehide_window()
+
+        # Ninguém resolveu. AGORA sim é bloqueio: insistir contra um desafio que
+        # nem uma pessoa destravou é como um captcha vira conta suspensa.
+        raise ChallengeDetected(
+            "Workana", "turnstile no formulário não resolvido", page.url
+        )
+
+    async def _aguardar_token(self, page: Page, segundos: int) -> bool:
+        """Espera o token aparecer, olhando de segundo em segundo."""
+        for _ in range(segundos):
+            await page.wait_for_timeout(1000)
+            if await self._turnstile_token(page):
+                return True
+        return False
+
     async def _submit(self, page: Page) -> ProposalResult:
         """O clique final."""
+        # ANTES do clique: a Workana recusa o envio sem o token, e a recusa é
+        # indistinguível de um formulário mal preenchido.
+        await self._ensure_turnstile(page)
+
         submit = await _first_match(page, self.sel.chain("proposal", "submit"))
         if submit is None:
-            await self._check_challenge(page)
+            await self._check_challenge(page, embedded_ok=True)
             return ProposalResult(ok=False, message="botão de envio não encontrado")
 
         url_antes = page.url
         submit_css = self.sel.chain("proposal", "submit")[0]
         await humanize.human_click(submit)
 
-        # COMO SABER QUE DEU CERTO.
-        #
-        # O v1 procurava um marcador de confirmação (`project_type_evalbids_worker`)
-        # que — confirmado pelo Lucas — nem sempre aparece; o próprio v1 não
-        # capturava a confirmação de forma confiável. Um marcador frágil dá
-        # falso-negativo: a proposta VAI, mas o app diz que falhou.
-        #
-        # O sinal robusto é comportamental: ao enviar, a Workana SAI do
-        # formulário de proposta — redireciona para a conversa com o cliente, ou
-        # substitui o formulário. Então sucesso = o formulário de bid sumiu (o
-        # botão "Enviar orçamento" deixou de existir) OU a URL mudou para fora
-        # de /messages/bid/.
+        if await self._saiu_do_formulario(page, submit_css, url_antes):
+            return ProposalResult(ok=True, message="proposta enviada", connects_spent=1)
+
+        # O formulário continua na tela. Antes concluíamos direto "faltou
+        # preencher um campo obrigatório" — mas um desafio no envio produz
+        # exatamente este sintoma, e essa leitura errada mandava a fila seguir
+        # para a próxima proposta como se fosse um erro de formulário. Checa o
+        # bloqueio ANTES de culpar o formulário.
+        await self._check_challenge(page, embedded_ok=True)
+
+        # O caso específico que mais cai aqui: o token do Turnstile venceu entre
+        # marcar e enviar (eles duram ~5 min). A Workana devolve "preencha o
+        # CAPTCHA" com o formulário INTACTO — ou seja, dá para marcar de novo e
+        # reenviar sem refazer nada. UMA tentativa só: se o segundo envio também
+        # não sair, o problema não é o token.
+        erro_captcha = parsing.fold(
+            self.sel.get("proposal", "turnstile", "server_error_text", default="")
+        )
+        if erro_captcha and erro_captcha in await self._texto_do_corpo(page):
+            log.info("token do turnstile venceu; marcando de novo e reenviando")
+            await self._ensure_turnstile(page)
+            submit = await _first_match(page, self.sel.chain("proposal", "submit"))
+            if submit is not None:
+                await humanize.human_click(submit)
+                if await self._saiu_do_formulario(page, submit_css, url_antes):
+                    return ProposalResult(
+                        ok=True, message="proposta enviada", connects_spent=1
+                    )
+
+        return ProposalResult(
+            ok=False,
+            message=(
+                "o formulário de proposta continuou na tela após enviar — "
+                "pode ter faltado preencher algum campo obrigatório. "
+                "Confira no site."
+            ),
+        )
+
+    async def _texto_do_corpo(self, page: Page) -> str:
+        """O texto visível da página, dobrado (minúsculo, sem acento)."""
+        try:
+            return parsing.fold(await page.locator("body").inner_text(timeout=3000))
+        except Exception:
+            return ""
+
+    async def _saiu_do_formulario(
+        self, page: Page, submit_css: str, url_antes: str
+    ) -> bool:
+        """COMO SABER QUE DEU CERTO.
+
+        O v1 procurava um marcador de confirmação (`project_type_evalbids_worker`)
+        que — confirmado pelo Lucas — nem sempre aparece; o próprio v1 não
+        capturava a confirmação de forma confiável. Um marcador frágil dá
+        falso-negativo: a proposta VAI, mas o app diz que falhou.
+
+        O sinal robusto é comportamental: ao enviar, a Workana SAI do formulário
+        de proposta — redireciona para a conversa com o cliente, ou substitui o
+        formulário. Então sucesso = o botão de envio deixou de existir OU a URL
+        mudou para fora de `/messages/bid/`.
+        """
         try:
             await page.wait_for_function(
                 """([submitSel, urlAntes]) => {
@@ -707,23 +893,9 @@ class WorkanaAdapter:
                 arg=[submit_css, url_antes],
                 timeout=20000,
             )
+            return True
         except Exception:
-            # O formulário continua na tela após 20s. Antes concluíamos direto
-            # "faltou preencher um campo obrigatório" — mas um desafio no envio
-            # produz exatamente este sintoma, e essa leitura errada mandava a
-            # fila seguir para a próxima proposta como se fosse um erro de
-            # formulário. Checa o bloqueio ANTES de culpar o formulário.
-            await self._check_challenge(page)
-            return ProposalResult(
-                ok=False,
-                message=(
-                    "o formulário de proposta continuou na tela após enviar — "
-                    "pode ter faltado preencher algum campo obrigatório. "
-                    "Confira no site."
-                ),
-            )
-
-        return ProposalResult(ok=True, message="proposta enviada", connects_spent=1)
+            return False
 
     # ------------------------------------------------------------------
     # Conta

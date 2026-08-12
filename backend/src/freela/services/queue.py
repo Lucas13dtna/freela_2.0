@@ -128,6 +128,42 @@ def retry(session: Session, proposal_id: int) -> Proposal | None:
     return p
 
 
+def mark_sent_manually(session: Session, proposal_id: int) -> Proposal | None:
+    """Você enviou esta proposta À MÃO na Workana. O app para de contá-la como
+    pendente.
+
+    Existe por um caso REAL (12/08/2026): a Workana pediu o CAPTCHA no meio do
+    envio, o Lucas marcou e clicou em "Enviar orçamento" ele mesmo — a proposta
+    FOI —, mas o app tinha devolvido o item para `QUEUED` e não havia como
+    dizer a ele que já tinha ido. Isso não é cosmético: ao liberar o disjuntor,
+    a fila reenviaria a mesma proposta, gastando outra conexão e mandando duas
+    mensagens ao mesmo cliente.
+
+    Faz exatamente o que um envio bem-sucedido faz — inclusive tirar o lead de
+    "novos" —, com uma diferença registrada no `error`: quem confirmou foi você,
+    não a plataforma. `connects_spent=1` porque a conexão foi gasta do mesmo
+    jeito; é assim que o teto diário e o custo continuam batendo com a realidade.
+    """
+    p = session.get(Proposal, proposal_id)
+    if p is None or p.status == ProposalStatus.SENT:
+        return None
+
+    p.status = ProposalStatus.SENT
+    p.sent_at = datetime.now()
+    p.connects_spent = p.connects_spent or 1
+    p.error = None
+    session.add(p)
+
+    lead = session.get(Lead, p.lead_id)
+    if lead is not None:
+        lead.status = LeadStatus.APPLIED
+        session.add(lead)
+
+    session.commit()
+    session.refresh(p)
+    return p
+
+
 def recover_orphaned_sends(session: Session) -> int:
     """Resolve propostas presas em 'sending' de um envio interrompido.
 

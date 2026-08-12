@@ -631,6 +631,22 @@ async def cancel_queued(proposal_id: int, session: Session = Depends(get_session
     return {"cancelled": proposal_id}
 
 
+@router.post("/queue/{proposal_id}/sent", response_model=QueueItemOut)
+async def mark_sent(proposal_id: int, session: Session = Depends(get_session)):
+    """"Eu já mandei esta à mão." Tira a proposta da fila sem reenviar.
+
+    Sem isto, uma proposta que você concluiu no site (o caso do CAPTCHA no meio
+    do envio) fica em `QUEUED` para sempre — e o app a reenvia quando a fila
+    voltar, gastando outra conexão e mandando duas mensagens ao mesmo cliente.
+    """
+    p = queue_service.mark_sent_manually(session, proposal_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="item não encontrado ou já enviado")
+    await bus.emit("queue_changed")
+    await bus.log("Proposta marcada como enviada por você.")
+    return _queue_out(session, p)
+
+
 @router.post("/queue/{proposal_id}/retry", response_model=QueueItemOut)
 async def retry_queued(proposal_id: int, session: Session = Depends(get_session)):
     """Devolve uma proposta que falhou para a fila."""

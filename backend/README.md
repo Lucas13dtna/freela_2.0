@@ -20,6 +20,28 @@ conveniência — é o disfarce. Ver `src/freela/browser.py`.
 
 Confira: <http://127.0.0.1:8765/health>
 
+## Empacotar
+
+Quem compila é o `build.ps1` da raiz; aqui ficam as duas peças que ele usa:
+
+| Peça | Papel |
+| --- | --- |
+| `src/freela/__main__.py` | Ponto de entrada do `.exe`. O app Flutter executa o backend empacotado **sem argumento nenhum**, então a linha do uvicorn (host, porta 8765) mora aqui dentro. Serve em dev também: `python -m freela`. |
+| `freela-backend.spec` | Receita do PyInstaller. **Versionada** — já esteve no `.gitignore`, e o efeito era o app saber procurar um executável que nada no repositório sabia produzir. |
+
+Duas escolhas do `.spec` que não são default, e o porquê:
+
+- **`--onedir`, não `--onefile`.** O onefile extrai tudo — inclusive o `node.exe`
+  do driver do Patchright — para uma pasta temporária a cada execução: segundos
+  no start e o padrão que antivírus trata como suspeito.
+- **`collect_all("patchright")`.** O Patchright chama o driver do Playwright por
+  subprocesso. Sem os binários junto, o `.exe` compila, sobe e responde
+  `/health` — e só quebra na primeira busca, que é o pior momento para descobrir.
+
+O PyInstaller **não** é dependência do projeto: o `build.ps1` o instala no venv
+na primeira vez. Prendê-lo no `pyproject` faria todo mundo baixá-lo para rodar
+um teste.
+
 ## Testes
 
 ```bash

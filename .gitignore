@@ -28,7 +28,10 @@ backend/stealth_out.txt
 # Empacotamento (PyInstaller + flutter build)
 dist/
 backend/build/
-*.spec
+# `*.spec` NÃO entra aqui. A regra padrão do PyInstaller ignora o .spec, e era
+# isso que deixava o empacotamento irreprodutível: o `backend.dart` sabia
+# procurar o `freela-backend.exe`, e nada versionado sabia produzi-lo. O
+# `backend/freela-backend.spec` é a receita, e receita mora no repositório.
 
 # Editores
 .idea/

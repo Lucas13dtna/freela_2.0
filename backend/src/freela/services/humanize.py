@@ -83,8 +83,15 @@ async def dwell(page: Page, low: float = 1.2, high: float = 3.5) -> None:
 async def human_scroll(page: Page, passos: int | None = None) -> None:
     """Rola a página como quem lê: alguns golpes de roda, de tamanhos diferentes.
 
-    Tem um efeito colateral útil além do disfarce: a listagem da Workana é um app
-    Vue e partes dela só se materializam quando entram na viewport.
+    É disfarce, e só. A versão anterior deste texto afirmava que a listagem da
+    Workana só materializa cards quando eles entram na viewport — MEDIDO em
+    04/08/2026, é falso: os cards existem no DOM assim que o Vue renderiza, e o
+    parser extrai a página inteira sem rolagem alguma. O único `lazy` da
+    listagem é `loading="lazy"` em bandeiras e avatares.
+
+    Consequência prática: o alcance daqui é curto (2 a 5 golpes cobrem 560 a
+    3.600px de uma listagem de ~10.400px) e isso não custa lead nenhum. Não
+    aumente estes números esperando achar mais projetos.
     """
     passos = passos if passos is not None else random.randint(2, 5)
     for _ in range(passos):

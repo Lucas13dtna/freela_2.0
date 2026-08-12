@@ -61,9 +61,6 @@ __all__ = [
 #: caso de o app ficar aberto sozinho.
 BLOCK_COOLDOWN = timedelta(hours=2)
 
-LOCALE = "pt-BR"
-TIMEZONE = "America/Sao_Paulo"
-
 #: Minimizar sem roubar o foco (`SW_SHOWMINNOACTIVE`).
 #:
 #: A primeira tentativa de "esconder a janela" foi jogá-la para
@@ -93,6 +90,18 @@ def launch_kwargs(headless: bool = False, offscreen: bool = False) -> dict:
     - **`--disable-blink-features=AutomationControlled`** — removido. O Patchright
       já trata isso na origem; passar a flag junto é redundante e, pior, a flag
       em si é observável.
+    - **`locale=` e `timezone_id=`** — removidos em 12/08/2026, e pelo mesmo
+      motivo de todo o resto: eram a última mentira que sobrou. Medido, com
+      perfil novo dos dois lados: com `locale="pt-BR"`, `navigator.languages`
+      vira `["pt-BR"]` — UMA entrada — e o `Accept-Language` sai como `pt-BR`
+      cru, sem q-values. O Chrome desta máquina, sem override, diz
+      `["pt-BR","pt","en-US","en"]`. Nenhum Chrome de verdade tem uma língua só,
+      e o `Accept-Language` viaja em TODA requisição — é a mesma forma exata do
+      bug do `Sec-CH-UA: "HeadlessChrome"`, uma linha abaixo. O `timezone_id`
+      era pior porque não comprava nada: a máquina já resolve
+      `America/Sao_Paulo` sozinha, então era um override cujo único efeito
+      possível era ser pego. O site continua vindo em português: sem override o
+      `Accept-Language` ainda começa em `pt-BR`.
     - **playwright-stealth** — removido. Os patches dele são hoje assinaturas
       conhecidas, e existiam para maquiar um headless. Com Chrome real não há o
       que maquiar: o baseline mostrava "WebGL por hardware: Intel Iris" só porque
@@ -125,8 +134,9 @@ def launch_kwargs(headless: bool = False, offscreen: bool = False) -> dict:
         # produção nunca liga isto — ver o bloco acima.
         "headless": headless,
         "no_viewport": True,
-        "locale": LOCALE,
-        "timezone_id": TIMEZONE,
+        # Sem `locale`/`timezone_id`: o Chrome da máquina já é pt-BR e
+        # America/Sao_Paulo, e o override quebrava `navigator.languages`.
+        # Ver o bloco acima.
         "args": ["--no-first-run", "--no-default-browser-check"],
     }
 
@@ -164,9 +174,20 @@ def _comandar_janelas_do_perfil(comando: int) -> int:
     encostava numa borda mostrando só uma tirinha — e continuava na barra de
     tarefas do mesmo jeito.
 
-    Minimizar não mexe em nada que o site consiga observar: a janela mantém
-    tamanho, `screen`, `devicePixelRatio` e barra de rolagem reais. É o preço
-    zero que o headless não consegue pagar.
+    Minimizar não mexe em nada que o site consiga observar — isto foi MEDIDO em
+    04/08/2026, com a janela comprovadamente minimizada (`IsIconic`): `screen`
+    segue 1536x864, `devicePixelRatio` 1.25, a barra de rolagem 15px, e —
+    o que surpreende — `document.visibilityState` continua `"visible"` e
+    `document.hasFocus()` continua `true`. A página não percebe a minimização,
+    porque o Patchright já passa `--disable-backgrounding-occluded-windows` e
+    `--disable-renderer-backgrounding`. É o preço zero que o headless não paga.
+
+    A automação também não sofre: rolagem, clique (`isTrusted: true`), digitação
+    e `bounding_box` funcionam minimizados, e `setInterval` mantém a cadência
+    (20 disparos em 1s). O ÚNICO efeito medido é o `requestAnimationFrame`, que
+    cai para ~2 quadros por segundo — nada que usemos, mas anotado aqui porque é
+    a única incoerência observável: uma página que se declara "visible" e
+    entrega 2fps. Se algum dia isso virar sinal, o remédio é não esconder.
     """
     if sys.platform != "win32":
         return 0
@@ -403,6 +424,28 @@ class BrowserManager:
         self._blocked_until = None
         self._block_reason = ""
 
+    # ------------------------------------------------------------------
+    # Janela — para quem precisa chamar o Lucas no meio de uma operação
+    # ------------------------------------------------------------------
+
+    def show_window(self) -> None:
+        """Traz a janela de volta à tela, SEM devolver o navegador ao Lucas.
+
+        Diferente de `begin_manual`: aquele pega o `_op_lock` e suspende a
+        automação, o que só serve para quem está FORA de uma operação. Quem já
+        está dentro de uma (o envio de proposta, diante de um captcha no
+        formulário) travaria no próprio lock que já segura.
+
+        Aqui a operação continua dona da sessão; a janela só deixa de estar
+        minimizada para o Lucas conseguir clicar no que precisa.
+        """
+        _restaurar_janelas_do_perfil()
+
+    def rehide_window(self) -> None:
+        """Reesconde, se era para estar escondida. No-op se não era."""
+        if self._offscreen:
+            _minimizar_janelas_do_perfil()
+
     async def screenshot_evidence(self, name: str) -> str | None:
         """Guarda uma foto da tela no momento do bloqueio.
 
@@ -568,6 +611,7 @@ class BrowserManager:
             assert self._context is not None
             log.debug("sessão de navegador (%d aba[s]): %s", count, reason)
 
+            abertas_antes = len(self._context.pages)
             paginas = [await self._ensure_tab()]
             extras: list[Page] = []
             try:
@@ -575,6 +619,21 @@ class BrowserManager:
                     extra = await self._context.new_page()
                     extras.append(extra)
                     paginas.append(extra)
+
+                # ABRIR ABA DESMINIMIZA A JANELA. Medido em 04/08/2026: com o
+                # navegador escondido, um único `new_page()` traz a janela de
+                # volta para a tela (o `goto()` não traz — é a criação do alvo).
+                # Como a busca padrão lê 3 páginas, toda varredura fazia a
+                # janela pular na cara do Lucas, e nada a escondia de novo: o
+                # `_esconder()` só rodava no `start()`. Reesconder aqui, e não
+                # no `finally`, porque a janela precisa sumir ANTES da operação,
+                # não depois — é durante que ela incomoda.
+                #
+                # Chamada direta em vez de `_esconder()`: aquele repete por 2s
+                # esperando a janela EXISTIR, o que aqui já é certo.
+                if self._offscreen and len(self._context.pages) > abertas_antes:
+                    _minimizar_janelas_do_perfil()
+
                 yield paginas
             finally:
                 for extra in extras:

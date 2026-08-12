@@ -207,6 +207,52 @@ class TestUsoManual:
             assert page is not None
 
 
+class TestJanelaEscondida:
+    """Abrir aba DESMINIMIZA a janela — e nada a escondia de novo.
+
+    Medido em 04/08/2026 contra o Chrome real: com o navegador escondido, um
+    único `new_page()` traz a janela de volta para a tela (`IsIconic` vira
+    falso); o `goto()` não traz. Como `_esconder()` só rodava no `start()`, toda
+    busca — que abre uma aba por página da listagem — devolvia a janela à tela
+    do Lucas e ela ficava lá para sempre. Era o "esconder não funciona".
+    """
+
+    @pytest.fixture
+    def minimizacoes(self, monkeypatch) -> list[int]:
+        from freela import browser as b
+
+        chamadas: list[int] = []
+        monkeypatch.setattr(
+            b, "_minimizar_janelas_do_perfil", lambda: chamadas.append(1) or 1
+        )
+        return chamadas
+
+    async def test_abrir_abas_extras_reesconde_a_janela(self, manager, minimizacoes):
+        manager._offscreen = True
+
+        async with manager.session_pages(3, "busca"):
+            # DENTRO da operação: é durante que a janela incomoda, não depois.
+            assert minimizacoes, "a janela ficou na tela durante a busca"
+
+    async def test_operacao_sem_aba_nova_nao_mexe_na_janela(self, manager, minimizacoes):
+        """Uma aba só reaproveita a principal — nada desminimiza, nada a fazer."""
+        manager._offscreen = True
+
+        async with manager.session(" detalhe"):
+            pass
+
+        assert minimizacoes == []
+
+    async def test_janela_visivel_nunca_e_minimizada_sozinha(self, manager, minimizacoes):
+        """Quem escolheu ver o navegador não pode perdê-lo no meio da busca."""
+        manager._offscreen = False
+
+        async with manager.session_pages(3, "busca"):
+            pass
+
+        assert minimizacoes == []
+
+
 class TestPosicaoDaJanela:
     """O Chrome PERSISTE onde a janela estava e restaura ali na próxima vez.
 

@@ -459,6 +459,11 @@ class Api {
     await _decode(await http.delete(_u('/queue/$proposalId')));
   }
 
+  /// "Eu já mandei esta à mão." Tira da fila sem reenviar.
+  Future<void> markQueuedSent(int proposalId) async {
+    await _decode(await http.post(_u('/queue/$proposalId/sent')));
+  }
+
   Future<void> retryQueued(int proposalId) async {
     await _decode(await http.post(_u('/queue/$proposalId/retry')));
   }

@@ -14,11 +14,46 @@ import '../../models/sent.dart';
 /// esperam desfecho, que é assunto da mesma fila que as enviou.
 ///
 /// Registrar "ganhei" aqui é o que empurra o contrato para a Metrics.
-class SentSection extends ConsumerWidget {
+class SentSection extends ConsumerStatefulWidget {
   const SentSection({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SentSection> createState() => _SentSectionState();
+}
+
+/// A partir de quantas propostas no ar a busca aparece.
+///
+/// Com três propostas na tela, um campo de busca é ruído: você acha no olho. O
+/// campo continua visível enquanto há texto digitado, senão ele sumiria no meio
+/// da digitação assim que o filtro derrubasse a lista abaixo do limite.
+const _minimoParaBuscar = 5;
+
+/// Minúsculo e sem acento, dos dois lados da comparação.
+///
+/// Sem isto, procurar "video" não acha "Vídeo explicativo" — e os títulos da
+/// Workana são quase todos acentuados ("Animação", "Narração", "Edição"), que é
+/// justamente o que ninguém digita numa busca apressada.
+String _dobrar(String s) {
+  const de = 'áàâãäéèêëíìîïóòôõöúùûüçñ';
+  const para = 'aaaaaeeeeiiiiooooouuuucn';
+  var r = s.toLowerCase();
+  for (var i = 0; i < de.length; i++) {
+    r = r.replaceAll(de[i], para[i]);
+  }
+  return r;
+}
+
+class _SentSectionState extends ConsumerState<SentSection> {
+  final _busca = TextEditingController();
+
+  @override
+  void dispose() {
+    _busca.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final enviadas = ref.watch(sentProvider);
 
     return enviadas.when(
@@ -28,21 +63,82 @@ class SentSection extends ConsumerWidget {
         if (d.proposals.isEmpty && d.funnel.sent == 0) {
           return const SizedBox.shrink();
         }
+
+        final termo = _dobrar(_busca.text.trim());
+        final visiveis = termo.isEmpty
+            ? d.proposals
+            : d.proposals
+                  .where(
+                    (p) =>
+                        _dobrar(p.leadTitle).contains(termo) ||
+                        _dobrar(p.author).contains(termo),
+                  )
+                  .toList();
+
+        final mostrarBusca =
+            d.proposals.length >= _minimoParaBuscar || termo.isNotEmpty;
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _FaixaFunil(funnel: d.funnel),
             if (d.proposals.isNotEmpty) ...[
               const SizedBox(height: 14),
-              Text(
-                'No ar (${d.proposals.length})',
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
+              Row(
+                children: [
+                  Text(
+                    termo.isEmpty
+                        ? 'No ar (${d.proposals.length})'
+                        : 'No ar (${visiveis.length} de ${d.proposals.length})',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (mostrarBusca) ...[
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: SizedBox(
+                        height: 38,
+                        child: TextField(
+                          controller: _busca,
+                          onChanged: (_) => setState(() {}),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            prefixIcon: const Icon(Icons.search, size: 18),
+                            hintText: 'buscar por projeto ou cliente',
+                            hintStyle: const TextStyle(fontSize: 12),
+                            suffixIcon: termo.isEmpty
+                                ? null
+                                : IconButton(
+                                    icon: const Icon(Icons.close, size: 16),
+                                    tooltip: 'Limpar busca',
+                                    onPressed: () {
+                                      _busca.clear();
+                                      setState(() {});
+                                    },
+                                  ),
+                          ),
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
               const SizedBox(height: 8),
-              for (final p in d.proposals) _Card(proposta: p),
+              if (visiveis.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 18),
+                  child: Text(
+                    'Nenhuma proposta no ar casa com "${_busca.text.trim()}".',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                ),
+              for (final p in visiveis) _Card(proposta: p),
             ],
           ],
         );
@@ -191,11 +287,39 @@ class _Card extends ConsumerWidget {
                       ),
                       const SizedBox(width: 12),
                     ],
-                    Text(
-                      'R\$ ${proposta.bidAmount.toStringAsFixed(0)}',
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
+                    // O valor é clicável: dá para corrigi-lo sem ter que
+                    // decidir o desfecho. Antes o único jeito de mexer no
+                    // número era pelo diálogo do "Ganhei" — o que obrigava a
+                    // fechar o negócio para arrumar um valor errado.
+                    Tooltip(
+                      message: 'Corrigir o valor desta proposta',
+                      child: InkWell(
+                        onTap: () => _corrigirValor(context, ref),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 3,
+                            vertical: 2,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                'R\$ ${proposta.bidAmount.toStringAsFixed(0)}',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.edit_outlined,
+                                size: 11,
+                                color: AppColors.textMuted,
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -260,6 +384,86 @@ class _Card extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  /// Corrige o valor de uma proposta JÁ ENVIADA.
+  ///
+  /// É só registro: nada é reenviado para a Workana — o cliente continua vendo
+  /// o número que saiu. Existe porque o valor muda na conversa antes de fechar,
+  /// e uma proposta guardada com o número errado contamina duas coisas que
+  /// dependem dele: o ticket médio do funil e o preço que a IA aprende das
+  /// propostas ganhas (ver `services/ai.py`).
+  ///
+  /// Separado do "Ganhei" de propósito: antes, o único campo de valor editável
+  /// vivia dentro daquele diálogo, então arrumar um valor errado exigia
+  /// declarar o negócio fechado.
+  Future<void> _corrigirValor(BuildContext context, WidgetRef ref) async {
+    final valor = TextEditingController(
+      text: proposta.bidAmount.toStringAsFixed(0),
+    );
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Corrigir valor', style: TextStyle(fontSize: 17)),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                proposta.leadTitle,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: valor,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                onSubmitted: (_) => Navigator.pop(ctx, true),
+                decoration: const InputDecoration(
+                  labelText: 'Valor da proposta',
+                  prefixText: 'R\$ ',
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Corrige só o registro aqui. A proposta que o cliente '
+                'recebeu não muda.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: AppColors.textMuted,
+                  height: 1.45,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Salvar'),
+          ),
+        ],
+      ),
+    );
+
+    final v = double.tryParse(valor.text.replaceAll(',', '.'));
+    valor.dispose();
+    // `v == null` cobre o campo apagado: salvar "nada" apagaria o valor de uma
+    // proposta que existe. Melhor não fazer nada.
+    if (ok != true || v == null) return;
+
+    await ref.read(apiProvider).updateProposal(proposta.id, bidAmount: v);
+    ref.invalidate(sentProvider);
   }
 
   Future<void> _ganhei(BuildContext context, WidgetRef ref) async {

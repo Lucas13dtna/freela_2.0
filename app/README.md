@@ -30,6 +30,27 @@ cd app; flutter build windows
 
 Nunca edite `windows/runner/resources/app_icon.ico` à mão — ele é derivado.
 
+## Compilar
+
+```powershell
+.\build.ps1              # backend (PyInstaller) + app (Flutter), na raiz
+.\build.ps1 -SkipBackend # só o Dart mudou; pula a parte lenta
+.\build.ps1 -Run         # compila e abre
+```
+
+Sai em `app\build\windows\x64\runner\Release\`, já montado:
+
+```
+Freelas.exe
+backend\freela-backend.exe   <- o caminho que lib/core/backend.dart procura
+```
+
+Esse caminho é um contrato entre o script e o [backend.dart](lib/core/backend.dart);
+mudar de um lado exige mudar do outro. A receita do backend é o
+`backend/freela-backend.spec`, **versionado** — ele já esteve no `.gitignore`, e
+o efeito era o app saber procurar um executável que nada no repositório sabia
+produzir.
+
 ## Rodar em desenvolvimento
 
 ```powershell

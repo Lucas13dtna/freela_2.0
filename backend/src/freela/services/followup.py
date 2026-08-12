@@ -63,12 +63,15 @@ def sent_awaiting_outcome(session: Session) -> list[SentProposal]:
         )
     ).all()
     views = [_proposal_view(session, p) for p in enviadas]
-    views.sort(
-        key=lambda x: (
-            x.replied_at is None,
-            -(x.replied_at or x.sent_at or datetime.min).timestamp(),
-        )
-    )
+    # Duas ordenações estáveis em vez de uma chave composta, porque a chave
+    # composta precisava de `-datetime.timestamp()` para inverter a data — e
+    # `datetime.min.timestamp()` levanta `OSError: [Errno 22]` no Windows. O
+    # fallback que existia para o caso "proposta enviada sem data" era, ele
+    # próprio, o que derrubava a rota `/sent` nesse caso. E como a UI esconde a
+    # seção inteira quando `/sent` falha, o sintoma seria "as propostas no ar
+    # sumiram", sem erro nenhum na tela.
+    views.sort(key=lambda x: x.replied_at or x.sent_at or datetime.min, reverse=True)
+    views.sort(key=lambda x: x.replied_at is None)
     return views
 
 

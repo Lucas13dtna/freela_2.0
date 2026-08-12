@@ -27,6 +27,12 @@ meta:
   #
   # Deliberadamente ABRANGENTE: um falso positivo custa uma pausa (barato); um
   # falso negativo custa a conta (caro).
+  #
+  # EXCEÇÃO (12/08/2026): no FORMULÁRIO DE PROPOSTA o Turnstile não é bloqueio —
+  # é campo obrigatório, que a gente marca e segue. Ali `_check_challenge` é
+  # chamado com `embedded_ok=True`, que tira o marcador do Turnstile desta lista
+  # e mantém todo o resto. Fora do formulário, um Turnstile continua sendo
+  # desafio e continua parando tudo.
   challenge_markers:
     - "iframe[src*='recaptcha']"
     - "iframe[src*='hcaptcha']"
@@ -37,6 +43,10 @@ meta:
     - "div.g-recaptcha"
     - "div.h-captcha"
     - "form#challenge-form"
+  # Marcadores que, DENTRO do formulário de proposta, são CAMPO e não bloqueio.
+  # `_check_challenge(..., embedded_ok=True)` desconsidera só estes.
+  embedded_markers:
+    - "iframe[src*='turnstile']"
   # Fallback textual, para o desafio que vier sem um seletor que a gente conheça.
   # Comparado contra o texto do <body> em minúsculas, sem acento.
   challenge_texts:
@@ -168,6 +178,29 @@ proposal:
     - "div[class='row row-condensed'] div[class='col-md-4']"
   attach_confirm:
     - "a[class='btn btn-primary']"
+
+  # --- Turnstile: campo obrigatório do formulário desde 12/08/2026. ---
+  #
+  # Aparece de forma INTERMITENTE (a Cloudflare decide por score de risco): das
+  # duas primeiras propostas depois da correção de fingerprint, a primeira não
+  # teve widget e a segunda teve. Por isso tudo aqui é opcional — ausência do
+  # widget não é erro, é o caso comum.
+  turnstile:
+    # O campo escondido onde a Cloudflare deposita o token. É a ÚNICA prova de
+    # que o desafio foi resolvido: widget marcado sem token é widget não
+    # resolvido, e é isso que a Workana valida no servidor.
+    token_field:
+      - "input[name='cf-turnstile-response']"
+    # O container do widget na página da Workana (fora do iframe).
+    widget:
+      - "div.cf-turnstile"
+      - "div[data-sitekey]"
+    # O iframe da Cloudflare, onde mora o checkbox de verdade.
+    frame_url_contains: "challenges.cloudflare.com"
+    checkbox:
+      - "input[type='checkbox']"
+    # Erro que a Workana mostra quando o token não foi enviado.
+    server_error_text: "preencha o CAPTCHA"
 
   submit:
     - "input[value='Enviar orçamento']"

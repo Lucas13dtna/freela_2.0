@@ -271,6 +271,14 @@ class QueueNotifier extends AsyncNotifier<QueueState> {
     await ref.read(apiProvider).retryQueued(id);
     ref.invalidateSelf();
   }
+
+  /// Você concluiu o envio na Workana (o caso do CAPTCHA no meio do envio).
+  /// Invalida o status junto: o teto diário e o "enviadas hoje" mudam.
+  Future<void> markSent(int id) async {
+    await ref.read(apiProvider).markQueuedSent(id);
+    ref.invalidateSelf();
+    ref.invalidate(statusProvider);
+  }
 }
 
 final queueProvider = AsyncNotifierProvider<QueueNotifier, QueueState>(

@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
-from freela.db.models import Lead, Platform, ProposalStatus, SentMode
+from freela.db.models import Lead, LeadStatus, Platform, ProposalStatus, SentMode
 from freela.services import queue as q
 
 
@@ -250,3 +250,48 @@ class TestSemJanelaDeHorario:
         assert ritmo.intervalo_min > 0  # intervalo sorteado
         assert ritmo.pausa_longa_a_cada > 0  # pausa longa periódica
         assert ritmo.teto_diario > 0  # teto diário
+
+
+class TestJaEnvieiAMao:
+    """Você concluiu a proposta na Workana; o app precisa saber disso.
+
+    Caso real (12/08/2026): a Workana pediu o CAPTCHA no meio do envio, o Lucas
+    marcou e clicou em "Enviar orçamento" ele mesmo — a proposta FOI —, mas o
+    disjuntor tinha devolvido o item para `QUEUED`. Sem uma forma de contar isso
+    ao app, liberar a fila reenviaria a MESMA proposta: outra conexão gasta e
+    duas mensagens para o mesmo cliente.
+    """
+
+    def test_sai_da_fila_como_enviada(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1200.0, message="oi")
+        marcada = q.mark_sent_manually(session, p.id)
+        assert marcada is not None
+        assert marcada.status == ProposalStatus.SENT
+        assert marcada.sent_at is not None
+
+    def test_conta_a_conexao_gasta(self, session, lead):
+        """A conexão foi gasta igual — o teto diário tem que enxergar isso."""
+        p = q.enqueue(session, lead.id, bid_amount=1200.0, message="oi")
+        marcada = q.mark_sent_manually(session, p.id)
+        assert marcada.connects_spent == 1
+        assert q.sent_today(session) == 1
+
+    def test_tira_o_lead_de_novos(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1200.0, message="oi")
+        q.mark_sent_manually(session, p.id)
+        session.refresh(lead)
+        assert lead.status == LeadStatus.APPLIED
+
+    def test_some_da_fila_visivel(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=1200.0, message="oi")
+        q.mark_sent_manually(session, p.id)
+        assert [x.id for x in q.queued(session)] == []
+
+    def test_uma_proposta_ja_enviada_nao_muda(self, session, lead):
+        """Idempotência: clicar duas vezes não reescreve a data do envio."""
+        p = q.enqueue(session, lead.id, bid_amount=1200.0, message="oi")
+        q.mark_sent_manually(session, p.id)
+        assert q.mark_sent_manually(session, p.id) is None
+
+    def test_proposta_inexistente(self, session):
+        assert q.mark_sent_manually(session, 9999) is None

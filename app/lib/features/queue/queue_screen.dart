@@ -120,6 +120,41 @@ class _Item extends ConsumerWidget {
   final QueueItem item;
   const _Item({required this.item});
 
+  /// Confirma antes de marcar. Um clique errado aqui não some com a proposta —
+  /// ela deixa de ser enviada e você só descobre não vendo resposta nenhuma.
+  Future<void> _confirmarEnvioManual(
+    BuildContext context,
+    QueueNotifier n,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Já enviei esta', style: TextStyle(fontSize: 17)),
+        content: SizedBox(
+          width: 380,
+          child: Text(
+            'Confirma que a proposta para "${item.leadTitle}" já foi enviada '
+            'por você na Workana?\n\n'
+            'Ela sai da fila e passa a contar como enviada — o app não vai '
+            'mandá-la de novo.',
+            style: const TextStyle(fontSize: 13.5, height: 1.45),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Sim, já enviei'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await n.markSent(item.id);
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final n = ref.read(queueProvider.notifier);
@@ -188,6 +223,17 @@ class _Item extends ConsumerWidget {
                   onPressed: () => n.retry(item.id),
                   icon: const Icon(Icons.refresh, size: 16),
                   label: const Text('Tentar de novo'),
+                ),
+              // Quando a Workana pede o CAPTCHA no meio do envio e você conclui
+              // a proposta à mão, ela FOI — mas o app a devolveu para a fila e
+              // reenviaria ao liberar, gastando outra conexão e mandando duas
+              // mensagens ao mesmo cliente. Este botão é como você conta ao app
+              // o que aconteceu do lado de fora.
+              if (!item.isSending)
+                TextButton.icon(
+                  onPressed: () => _confirmarEnvioManual(context, n),
+                  icon: const Icon(Icons.check_circle_outline, size: 16),
+                  label: const Text('Já enviei'),
                 ),
               if (!item.isSending)
                 IconButton(
