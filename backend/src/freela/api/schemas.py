@@ -197,6 +197,29 @@ class SentProposalOut(BaseModel):
     replied_at: datetime | None
 
 
+class DecidedProposalOut(BaseModel):
+    """Uma proposta do HISTÓRICO — já ganha ou já perdida.
+
+    Espelha `followup.DecidedProposal` campo a campo. Ao contrário de
+    `SentProposalOut`, carrega o desfecho: sem `outcome_auto` a UI não teria
+    como avisar que aquela derrota foi assumida pelo app, e a reversão viraria
+    um botão sem contexto.
+    """
+
+    id: int
+    lead_title: str
+    lead_url: str
+    author: str
+    bid_amount: float
+    won_amount: float | None
+    sent_at: datetime | None
+    replied_at: datetime | None
+    outcome: str
+    outcome_at: datetime | None
+    outcome_auto: bool
+    score_at_send: int
+
+
 class SentOut(BaseModel):
     """As propostas no ar, mais o funil. Aparecem dentro da tela da Fila.
 
@@ -237,6 +260,9 @@ class FunnelOut(BaseModel):
     won: int
     lost: int
     pending: int
+    #: Quantas das `lost` a varredura assumiu. A UI mostra isto junto da taxa —
+    #: uma taxa que melhorou porque o app deduziu derrotas precisa dizer isso.
+    lost_auto: int
     reply_rate: float
     win_rate: float
     win_rate_decided: float

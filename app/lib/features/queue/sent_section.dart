@@ -140,6 +140,7 @@ class _SentSectionState extends ConsumerState<SentSection> {
                 ),
               for (final p in visiveis) _Card(proposta: p),
             ],
+            const _Historico(),
           ],
         );
       },
@@ -177,7 +178,12 @@ class _FaixaFunil extends StatelessWidget {
             // contam como "não ganhas" sem terem sido decididas.
             message:
                 'Entre as propostas que JÁ tiveram desfecho.\n'
-                'As ${funnel.pending} ainda no ar não entram na conta.',
+                'As ${funnel.pending} ainda no ar não entram na conta.'
+                // Uma taxa que melhorou porque o app deduziu derrotas precisa
+                // admitir isso — senão o número se explica sozinho errado.
+                '${funnel.lostAuto > 0 ? '\n\n${funnel.lostAuto} das '
+                          '${funnel.lost} derrotas foram assumidas pelo app, '
+                          'por tempo sem notícia.' : ''}',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -361,7 +367,13 @@ class _Card extends ConsumerWidget {
               child: const Text('Respondeu', style: TextStyle(fontSize: 12.5)),
             ),
           TextButton(
-            onPressed: () => _ganhei(context, ref),
+            onPressed: () => registrarGanho(
+              context,
+              ref,
+              proposalId: proposta.id,
+              leadTitle: proposta.leadTitle,
+              valorInicial: proposta.bidAmount,
+            ),
             child: const Text(
               'Ganhei',
               style: TextStyle(
@@ -465,115 +477,372 @@ class _Card extends ConsumerWidget {
     await ref.read(apiProvider).updateProposal(proposta.id, bidAmount: v);
     ref.invalidate(sentProvider);
   }
+}
 
-  Future<void> _ganhei(BuildContext context, WidgetRef ref) async {
-    // O valor da proposta é ponto de partida: o Lucas renegocia antes de
-    // fechar. O que vale — e o que segue para a Metrics — é o valor fechado.
-    final valor = TextEditingController(
-      text: proposta.bidAmount.toStringAsFixed(0),
-    );
-    DateTime? prazo;
+/// O histórico: o que já foi decidido.
+///
+/// Faltava por inteiro. Marcar "Ganhei" fazia o card sumir da tela e virar um
+/// número no funil — o app não tinha onde mostrar os projetos que você fechou,
+/// e uma perda registrada por engano não tinha por onde voltar.
+///
+/// Fica logo abaixo de "No ar" porque é a mesma lista num terceiro momento: a
+/// caminho, lá fora, resolvida.
+class _Historico extends ConsumerStatefulWidget {
+  const _Historico();
 
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: const Text('Fechou!', style: TextStyle(fontSize: 17)),
-          content: SizedBox(
-            width: 380,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  proposta.leadTitle,
+  @override
+  ConsumerState<_Historico> createState() => _HistoricoState();
+}
+
+class _HistoricoState extends ConsumerState<_Historico> {
+  String _aba = 'won';
+
+  @override
+  Widget build(BuildContext context) {
+    final lista = ref.watch(decidedProvider(_aba));
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 22),
+        Row(
+          children: [
+            const Text(
+              'Histórico',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(width: 16),
+            // Uma aba de cada vez, e não as duas listas empilhadas: o histórico
+            // só cresce, e mostrar tudo faria a Fila carregar o passado inteiro
+            // para exibir o presente.
+            ChoiceChip(
+              label: const Text('Ganhas'),
+              selected: _aba == 'won',
+              showCheckmark: false,
+              visualDensity: VisualDensity.compact,
+              onSelected: (_) => setState(() => _aba = 'won'),
+            ),
+            const SizedBox(width: 6),
+            ChoiceChip(
+              label: const Text('Perdidas'),
+              selected: _aba == 'lost',
+              showCheckmark: false,
+              visualDensity: VisualDensity.compact,
+              onSelected: (_) => setState(() => _aba = 'lost'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        lista.when(
+          loading: () => const Padding(
+            padding: EdgeInsets.symmetric(vertical: 18),
+            child: SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          ),
+          // Aqui o erro APARECE, ao contrário da seção "No ar", que se esconde
+          // quando falha. Uma lista vazia e uma lista quebrada são a mesma
+          // imagem, e a diferença entre "você não ganhou nada" e "o app não
+          // conseguiu ler" é grande demais para ficar em silêncio.
+          error: (e, _) => Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              'Não foi possível carregar o histórico: $e',
+              style: const TextStyle(fontSize: 12, color: AppColors.danger),
+            ),
+          ),
+          data: (itens) {
+            if (itens.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                child: Text(
+                  _aba == 'won'
+                      ? 'Nenhum projeto ganho registrado ainda.'
+                      : 'Nenhuma proposta perdida registrada ainda.',
                   style: const TextStyle(
                     fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: valor,
-                  autofocus: true,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Valor fechado',
-                    prefixText: 'R\$ ',
-                    helperText: 'o renegociado, não o da proposta',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  icon: const Icon(Icons.event_outlined, size: 16),
-                  label: Text(
-                    prazo == null
-                        ? 'Sem prazo definido'
-                        : 'Entrega ${prazo!.day}/${prazo!.month}',
-                  ),
-                  onPressed: () async {
-                    final hoje = DateTime.now();
-                    final d = await showDatePicker(
-                      context: ctx,
-                      initialDate: hoje.add(const Duration(days: 14)),
-                      firstDate: hoje,
-                      lastDate: DateTime(hoje.year + 2),
-                    );
-                    if (d != null) setState(() => prazo = d);
-                  },
-                ),
-                const SizedBox(height: 14),
-                const Text(
-                  'O contrato vai para a MoveSet Metrics. Se ela estiver '
-                  'fechada, espera na fila e é entregue quando você abrir.',
-                  style: TextStyle(
-                    fontSize: 11.5,
                     color: AppColors.textMuted,
-                    height: 1.45,
+                  ),
+                ),
+              );
+            }
+            return Column(
+              children: [for (final p in itens) _HistoricoCard(proposta: p)],
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class _HistoricoCard extends ConsumerWidget {
+  final DecidedProposal proposta;
+  const _HistoricoCard({required this.proposta});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ganha = proposta.isWon;
+    final cor = ganha ? AppColors.success : AppColors.textMuted;
+
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      radius: 10,
+      accent: cor,
+      accentWidth: 4,
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      ganha
+                          ? Icons.check_circle_outline
+                          : Icons.do_not_disturb_alt_outlined,
+                      size: 14,
+                      color: cor,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      // No ganho o número é o que entrou, e é a informação
+                      // principal do card. Na perda ele é só contexto.
+                      ganha
+                          ? 'R\$ ${proposta.amount.toStringAsFixed(0)}'
+                          : 'Perdida',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: cor,
+                      ),
+                    ),
+                    if (proposta.outcomeAt != null) ...[
+                      const SizedBox(width: 10),
+                      Text(
+                        _data(proposta.outcomeAt!),
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                    ],
+                    if (proposta.outcomeAuto) ...[
+                      const SizedBox(width: 10),
+                      const Tooltip(
+                        message:
+                            'Ninguém marcou esta como perdida: o app assumiu, '
+                            'porque passou do prazo sem notícia.\n'
+                            'Se ela fechou, use "Na verdade, ganhei".',
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.schedule,
+                              size: 12,
+                              color: AppColors.textMuted,
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              'por tempo',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: AppColors.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 10),
+                    if (proposta.author.isNotEmpty)
+                      Text(
+                        proposta.author,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                InkWell(
+                  onTap: proposta.leadUrl.isEmpty
+                      ? null
+                      : () => launchUrl(Uri.parse(proposta.leadUrl)),
+                  child: Text(
+                    proposta.leadTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-          actions: [
+          const SizedBox(width: 12),
+          // Só a perda reverte. Uma ganha não volta atrás: o contrato já saiu
+          // para a MoveSet Metrics com chave de idempotência, e o contrato de
+          // ingestão não tem evento de retratação.
+          if (!ganha)
             TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancelar'),
+              onPressed: () => registrarGanho(
+                context,
+                ref,
+                proposalId: proposta.id,
+                leadTitle: proposta.leadTitle,
+                valorInicial: proposta.bidAmount,
+                tituloDialogo: 'Na verdade, fechou!',
+              ),
+              child: const Text(
+                'Na verdade, ganhei',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.success,
+                ),
+              ),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Registrar'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    final v = double.tryParse(valor.text.replaceAll(',', '.'));
-    valor.dispose();
-    if (ok != true) return;
-
-    final status = await ref
-        .read(apiProvider)
-        .markWon(proposta.id, budget: v, deadline: prazo);
-    ref.invalidate(sentProvider);
-    ref.invalidate(statusProvider);
-
-    if (!context.mounted) return;
-    // Diz a verdade sobre o que aconteceu com a entrega, em vez de um
-    // "salvo!" que esconderia a Metrics estar fora do ar.
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          !status.configured
-              ? 'Registrado. A integração com a Metrics não está configurada '
-                    '(veja os Ajustes) — o contrato ficou na fila.'
-              : status.pending > 0
-              ? 'Registrado. A Metrics não respondeu: '
-                    '${status.pending} na fila, entregues quando ela abrir.'
-              : 'Registrado e enviado para a MoveSet Metrics.',
-        ),
+        ],
       ),
     );
   }
+
+  String _data(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+}
+
+/// Registra um contrato fechado e empurra para a MoveSet Metrics.
+///
+/// Função de topo, e não método de um card, porque serve a dois chamadores: o
+/// "Ganhei" de uma proposta no ar e o "Na verdade, ganhei" de uma perdida. São
+/// a mesma operação — `mark_won` sobrescreve o desfecho anterior sem tratamento
+/// especial —, e duplicar o diálogo faria as duas divergirem na primeira vez que
+/// alguém mexesse em uma delas.
+Future<void> registrarGanho(
+  BuildContext context,
+  WidgetRef ref, {
+  required int proposalId,
+  required String leadTitle,
+  required double valorInicial,
+  String tituloDialogo = 'Fechou!',
+}) async {
+  // O valor da proposta é ponto de partida: o Lucas renegocia antes de fechar.
+  // O que vale — e o que segue para a Metrics — é o valor fechado.
+  final valor = TextEditingController(text: valorInicial.toStringAsFixed(0));
+  DateTime? prazo;
+
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) => AlertDialog(
+        title: Text(tituloDialogo, style: const TextStyle(fontSize: 17)),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                leadTitle,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: valor,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Valor fechado',
+                  prefixText: 'R\$ ',
+                  helperText: 'o renegociado, não o da proposta',
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.event_outlined, size: 16),
+                label: Text(
+                  prazo == null
+                      ? 'Sem prazo definido'
+                      : 'Entrega ${prazo!.day}/${prazo!.month}',
+                ),
+                onPressed: () async {
+                  final hoje = DateTime.now();
+                  final d = await showDatePicker(
+                    context: ctx,
+                    initialDate: hoje.add(const Duration(days: 14)),
+                    firstDate: hoje,
+                    lastDate: DateTime(hoje.year + 2),
+                  );
+                  if (d != null) setState(() => prazo = d);
+                },
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'O contrato vai para a MoveSet Metrics. Se ela estiver '
+                'fechada, espera na fila e é entregue quando você abrir.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: AppColors.textMuted,
+                  height: 1.45,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Registrar'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  final v = double.tryParse(valor.text.replaceAll(',', '.'));
+  valor.dispose();
+  if (ok != true) return;
+
+  final status = await ref
+      .read(apiProvider)
+      .markWon(proposalId, budget: v, deadline: prazo);
+
+  ref.invalidate(sentProvider);
+  ref.invalidate(statusProvider);
+  // As duas abas do histórico: a proposta entra numa e, quando é reversão,
+  // sai da outra.
+  ref.invalidate(decidedProvider('won'));
+  ref.invalidate(decidedProvider('lost'));
+
+  if (!context.mounted) return;
+  // Diz a verdade sobre o que aconteceu com a entrega, em vez de um "salvo!"
+  // que esconderia a Metrics estar fora do ar.
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        !status.configured
+            ? 'Registrado. A integração com a Metrics não está configurada '
+                  '(veja os Ajustes) — o contrato ficou na fila.'
+            : status.pending > 0
+            ? 'Registrado. A Metrics não respondeu: '
+                  '${status.pending} na fila, entregues quando ela abrir.'
+            : 'Registrado e enviado para a MoveSet Metrics.',
+      ),
+    ),
+  );
 }

@@ -14,6 +14,7 @@ class LeadsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final leads = ref.watch(leadsProvider);
     final minScore = ref.watch(minScoreFilterProvider);
+    final tiers = ref.watch(workTierFilterProvider);
 
     // Quais leads já viraram proposta. Vem da FILA, não do lead: `QueueItemOut`
     // já traz o `lead_id`, então cruzar as duas listas aqui evita uma consulta
@@ -32,6 +33,8 @@ class LeadsScreen extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _Toolbar(minScore: minScore),
+        const SizedBox(height: 10),
+        _FiltroDeClasse(selecionadas: tiers),
         const SizedBox(height: 12),
         Expanded(
           child: leads.when(
@@ -40,11 +43,16 @@ class LeadsScreen extends ConsumerWidget {
                 ? _LoginExpired(error: e)
                 : _Error(message: '$e'),
             data: (all) {
-              // Filtro de score aplicado AQUI, na tela — instantâneo, sem
-              // re-buscar no backend (era o que fazia o slider piscar).
-              final list = all.where((l) => l.score >= minScore).toList();
+              // Filtros aplicados AQUI, na tela — instantâneo, sem re-buscar
+              // no backend (era o que fazia o slider piscar).
+              final list = all
+                  .where((l) => l.score >= minScore)
+                  .where((l) => tiers.isEmpty || tiers.contains(l.workTier))
+                  .toList();
               if (all.isEmpty) return const _Empty();
-              if (list.isEmpty) return _NoneAboveScore(minScore: minScore);
+              if (list.isEmpty) {
+                return _NadaNoFiltro(minScore: minScore, tiers: tiers);
+              }
               return ListView.builder(
                 padding: const EdgeInsets.only(right: 8, bottom: 20),
                 itemCount: list.length,
@@ -277,32 +285,91 @@ class _Busy extends StatelessWidget {
   );
 }
 
-class _NoneAboveScore extends StatelessWidget {
-  final int minScore;
-  const _NoneAboveScore({required this.minScore});
+/// Os tipos de trabalho, na ORDEM DE VALOR do ranking.
+///
+/// Vale a pena serem chips e não um dropdown: a ordem da esquerda para a
+/// direita é a própria hierarquia, então a barra também ensina o modelo.
+const _kTiers = <String, String>{
+  'explicativo': 'Explicativo / SaaS',
+  'animado': 'Animado',
+  'institucional': 'Institucional',
+  'edicao': 'Edição',
+  'indefinido': 'Indefinido',
+  'pessoal': 'Pessoal',
+};
+
+class _FiltroDeClasse extends ConsumerWidget {
+  final Set<String> selecionadas;
+  const _FiltroDeClasse({required this.selecionadas});
+
   @override
-  Widget build(BuildContext context) => Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
+  Widget build(BuildContext context, WidgetRef ref) {
+    final filtro = ref.read(workTierFilterProvider.notifier);
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const Icon(
-          Icons.filter_alt_off_outlined,
-          size: 44,
-          color: AppColors.textMuted,
-        ),
-        const SizedBox(height: 12),
-        Text(
-          'Nenhum lead com score ≥ $minScore.',
-          style: const TextStyle(fontSize: 15, color: AppColors.textMuted),
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Abaixe o score mínimo para ver mais.',
-          style: TextStyle(fontSize: 12, color: AppColors.textMuted),
-        ),
+        for (final e in _kTiers.entries)
+          FilterChip(
+            label: Text(e.value),
+            selected: selecionadas.contains(e.key),
+            onSelected: (_) => filtro.toggle(e.key),
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+          ),
+        if (selecionadas.isNotEmpty)
+          TextButton(
+            onPressed: filtro.clear,
+            child: const Text('Limpar'),
+          ),
       ],
-    ),
-  );
+    );
+  }
+}
+
+class _NadaNoFiltro extends StatelessWidget {
+  final int minScore;
+  final Set<String> tiers;
+  const _NadaNoFiltro({required this.minScore, required this.tiers});
+
+  @override
+  Widget build(BuildContext context) {
+    // Dizer QUAL filtro esvaziou a lista, porque agora são dois e o usuário
+    // não deve ter que adivinhar em qual mexer.
+    final porClasse = tiers.isNotEmpty;
+    final motivo = porClasse && minScore > 0
+        ? 'Nenhum lead dessas classes com score ≥ $minScore.'
+        : porClasse
+        ? 'Nenhum lead das classes selecionadas.'
+        : 'Nenhum lead com score ≥ $minScore.';
+    final saida = porClasse
+        ? 'Selecione mais classes ou limpe o filtro.'
+        : 'Abaixe o score mínimo para ver mais.';
+
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.filter_alt_off_outlined,
+            size: 44,
+            color: AppColors.textMuted,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            motivo,
+            style: const TextStyle(fontSize: 15, color: AppColors.textMuted),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            saida,
+            style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _Empty extends StatelessWidget {

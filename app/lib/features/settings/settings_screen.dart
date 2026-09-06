@@ -36,6 +36,8 @@ class SettingsScreen extends ConsumerWidget {
           const SizedBox(height: 16),
           _FilaEnvio(values: values),
           const SizedBox(height: 16),
+          _PerdaAutomatica(values: values),
+          const SizedBox(height: 16),
           AiSettings(values: values),
           const SizedBox(height: 16),
           const PortfoliosSettings(),
@@ -435,4 +437,90 @@ class _NumField extends StatelessWidget {
       ),
     ],
   );
+}
+
+
+/// Perda automática — quando o app assume que uma proposta morreu.
+///
+/// O desfecho era 100% manual, e ninguém volta para marcar "Perdi" numa
+/// proposta de dois meses atrás. Elas ficavam sem desfecho para sempre, e como
+/// a taxa de vitória divide pelas DECIDIDAS, o denominador nunca crescia — a
+/// taxa era otimista por omissão, não por mérito.
+class _PerdaAutomatica extends ConsumerStatefulWidget {
+  final Map<String, dynamic> values;
+  const _PerdaAutomatica({required this.values});
+
+  @override
+  ConsumerState<_PerdaAutomatica> createState() => _PerdaAutomaticaState();
+}
+
+class _PerdaAutomaticaState extends ConsumerState<_PerdaAutomatica> {
+  late final TextEditingController _dias = TextEditingController(
+    text: '${widget.values['auto_lost_after_days'] ?? 21}',
+  );
+  late final TextEditingController _diasRespondida = TextEditingController(
+    text: '${widget.values['auto_lost_after_days_replied'] ?? 45}',
+  );
+  late bool _ligado = widget.values['auto_lost_enabled'] as bool? ?? true;
+
+  @override
+  void dispose() {
+    _dias.dispose();
+    _diasRespondida.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsCard(
+      title: 'Perda automática',
+      subtitle:
+          'Propostas que passam do prazo sem notícia viram perdidas sozinhas. '
+          'Continuam no Histórico, marcadas como "por tempo", e você reverte '
+          'com "Na verdade, ganhei" se alguma fechar.',
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Assumir a derrota depois do prazo',
+            style: TextStyle(fontSize: 14),
+          ),
+          subtitle: const Text(
+            'Desligado, a taxa de vitória volta a contar só o que você marcou '
+            'à mão — e sobe artificialmente conforme as esquecidas se acumulam.',
+            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+          ),
+          value: _ligado,
+          onChanged: (v) => setState(() => _ligado = v),
+        ),
+        const SizedBox(height: 12),
+        _NumField(
+          label: 'Dias sem resposta',
+          controller: _dias,
+          help: 'Conta a partir do envio. Silêncio total é morte anunciada.',
+        ),
+        const SizedBox(height: 12),
+        _NumField(
+          label: 'Dias após a última resposta',
+          controller: _diasRespondida,
+          help:
+              'Conta a partir da RESPOSTA, não do envio: uma negociação que '
+              'respondeu ontem não pode morrer pela data em que saiu.',
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton(
+            onPressed: () => saveSettings(context, ref, {
+              'auto_lost_enabled': _ligado,
+              'auto_lost_after_days': int.tryParse(_dias.text) ?? 21,
+              'auto_lost_after_days_replied':
+                  int.tryParse(_diasRespondida.text) ?? 45,
+            }),
+            child: const Text('Salvar'),
+          ),
+        ),
+      ],
+    );
+  }
 }

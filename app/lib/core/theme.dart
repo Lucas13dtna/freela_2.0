@@ -25,6 +25,19 @@ abstract class AppColors {
   static const success = Color(0xFF2DCC9A);
   static const danger = Color(0xFFE21C64);
 
+  /// O mesmo verde do `success` (matiz ~162°), porém mais escuro e mais denso.
+  ///
+  /// Existe porque a escala do score precisa de DOIS verdes: o topo (82+, o
+  /// trabalho ideal) e o degrau logo abaixo (50+, empresa em animado ou
+  /// institucional). Um lead bom não pode ser pintado com o marinho da marca —
+  /// contra o branco ele tem contraste de texto, não de destaque, e o card
+  /// ficava apagado justamente na faixa que o Lucas mais olha.
+  ///
+  /// A diferença entre os dois é de LUMINOSIDADE, não de matiz: lado a lado na
+  /// lista eles se distinguem na hora, e a escala continua lendo como uma só
+  /// rampa (verde escuro → verde claro conforme sobe).
+  static const successDeep = Color(0xFF1B9E78);
+
   /// Âmbar de atenção: teto diário batido, orçamento inflado, sessão a expirar.
   ///
   /// Este valor vivia copiado como `Color(0xFFF0A93B)` em seis telas. Um alerta
@@ -43,11 +56,22 @@ abstract class AppColors {
   static const textPrimary = Color(0xFF1F2A37);
   static const textMuted = Color(0xFF6B7A8C);
 
-  /// Cor do score: verde forte no topo, cinza no fundo.
+  /// Cor do score: verde claro no topo, cinza no fundo.
+  ///
+  /// Os cortes espelham os PISOS das bandas do backend (`score_bands`), então a
+  /// cor conta a mesma história que o número:
+  ///
+  ///   - **82+** `success` — só `explicativo:empresa` chega aqui. O trabalho
+  ///     ideal, e o único que alcança essa faixa.
+  ///   - **50+** `successDeep` — animado e institucional para empresa. Também
+  ///     verde: é trabalho que ele quer, e pintar de marinho o deixava apagado
+  ///     justamente na faixa que ele mais olha.
+  ///   - **28+** `warning` — o meio da tabela.
+  ///   - abaixo disso, cinza: edição e, no fundo, o pessoal.
   static Color forScore(int score) {
-    if (score >= 70) return success;
-    if (score >= 55) return primary;
-    if (score >= 45) return warning;
+    if (score >= 82) return success;
+    if (score >= 50) return successDeep;
+    if (score >= 28) return warning;
     return textMuted;
   }
 }

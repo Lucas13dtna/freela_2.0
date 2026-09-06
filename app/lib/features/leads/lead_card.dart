@@ -35,10 +35,11 @@ enum _EstadoNaFila {
 ///
 /// Diferente do v1, ele mostra o PORQUÊ do score, não só um selo "Destaque".
 /// Cada sinal visível aqui era invisível no v1:
+///   - a CLASSE do trabalho (tipo × público), que é o que decide o ranking
 ///   - nº de propostas concorrentes
 ///   - tempo desde a publicação
 ///   - nota e taxa de pagamento do cliente
-///   - os termos fortes que o scoring encontrou
+///   - os termos que decidiram a classificação
 class LeadCard extends StatelessWidget {
   final Lead lead;
   final VoidCallback onDismiss;
@@ -103,6 +104,8 @@ class LeadCard extends StatelessWidget {
                         ],
                       ],
                     ),
+                    const SizedBox(height: 8),
+                    _ClasseChip(lead: lead),
                     const SizedBox(height: 8),
                     _Signals(lead: lead),
                   ],
@@ -312,24 +315,91 @@ class _Fact extends StatelessWidget {
   }
 }
 
-/// O "porquê" do score: quais termos fortes o app encontrou.
+/// A classe do trabalho, que é o que de fato decide o ranking.
+///
+/// Fica no card porque o score sozinho não explica a ordem: dois leads com 61 e
+/// 40 não estão a 21 pontos de distância por acaso — estão em BANDAS
+/// diferentes, e nenhuma circunstância os cruza. Ver `score_bands` no backend.
+class _ClasseChip extends StatelessWidget {
+  final Lead lead;
+  const _ClasseChip({required this.lead});
+
+  @override
+  Widget build(BuildContext context) {
+    final pessoal = lead.isPersonalProject;
+    final cor = pessoal
+        ? AppColors.textMuted
+        : (lead.isForBusiness ? AppColors.primary : AppColors.textMuted);
+
+    final banda = lead.scoreBand;
+    final tooltip = StringBuffer(lead.workTierLabel)
+      ..write(' · ')
+      ..write(switch (lead.audience) {
+        'empresa' => 'cliente empresa',
+        'pessoa' => 'cliente pessoa física',
+        _ => 'público não identificado no briefing',
+      });
+    if (banda != null) {
+      tooltip.write(
+        '\nBanda de score: ${banda.$1.toStringAsFixed(0)}–'
+        '${banda.$2.toStringAsFixed(0)}. As circunstâncias (frescor, '
+        'concorrência, cliente, valor) só ordenam dentro dela.',
+      );
+    }
+
+    return Tooltip(
+      message: tooltip.toString(),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          _Tag(text: lead.workTierLabel, color: cor, filled: true),
+          if (lead.isForBusiness)
+            const _Tag(text: 'empresa', color: AppColors.primary),
+          if (lead.audience == 'pessoa')
+            const _Tag(text: 'pessoa física', color: AppColors.textMuted),
+          if (lead.hasLaunchSignal)
+            const _Tag(
+              text: 'lançamento',
+              color: AppColors.highlight,
+              filled: true,
+            ),
+          if (pessoal)
+            const _Tag(text: 'projeto pessoal', color: AppColors.textMuted),
+        ],
+      ),
+    );
+  }
+}
+
+/// O "porquê" da classificação: os termos que a decidiram.
 class _Reasons extends StatelessWidget {
   final Lead lead;
   const _Reasons({required this.lead});
 
   @override
   Widget build(BuildContext context) {
-    final strong = lead.strongTerms;
-    if (strong.isEmpty && !lead.isCommodity) return const SizedBox.shrink();
+    final tipo = lead.tierTerms;
+    final publico = lead.audienceTerms;
+    if (tipo.isEmpty && publico.isEmpty) return const SizedBox.shrink();
 
+    // Os termos de tipo vêm em destaque: são eles que escolhem a banda. Os de
+    // público entram apagados, como contexto — deslocam a banda, não a definem.
     return Wrap(
       spacing: 6,
       runSpacing: 6,
       children: [
-        for (final term in strong)
-          _Tag(text: term, color: AppColors.highlight, filled: true),
-        if (lead.isCommodity)
-          const _Tag(text: 'trabalho de volume', color: AppColors.textMuted),
+        for (final term in tipo.take(5))
+          _Tag(
+            text: term,
+            color: lead.isPersonalProject
+                ? AppColors.textMuted
+                : AppColors.highlight,
+            filled: true,
+          ),
+        for (final term in publico.take(3))
+          _Tag(text: term, color: AppColors.textMuted),
       ],
     );
   }

@@ -1,4 +1,4 @@
-"""Valor da proposta: classificação por tipo de serviço.
+"""Valor da proposta, a partir da classe do trabalho.
 
 Contexto que o Lucas deu, e que define este módulo:
 
@@ -15,40 +15,31 @@ Contexto que o Lucas deu, e que define este módulo:
   vira um filtro: quem não pode pagar se auto-elimina. Travar na faixa
   destruiria esse posicionamento.
 
-A classificação usa a mesma máquina de termos do scoring (fronteira de palavra,
-sem acento), e a PRIMEIRA regra que casar vence — por isso a ordem importa:
-as regras premium vêm antes das de commodity.
+O que MUDOU: este módulo tinha a própria lista de termos, uma tabela de regras
+ordenada onde a primeira que casasse vencia. Eram duas classificações
+independentes do mesmo texto — a do score e a do preço — e elas já divergiam:
+`aplicativo` era termo forte no score e estava explicitamente fora do preço.
+Agora existe uma classificação só (`taxonomy.classify_work`), e o preço é uma
+consulta por tier.
+
+Note que a ordem do PREÇO não é a ordem do RANKING: institucional custa mais que
+animado, embora animado ranqueie acima de institucional. Não é inconsistência —
+o ranking mede o quanto o Lucas quer o trabalho, o preço mede a âncora de
+mercado daquele tipo de vídeo.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
 
-from freela.services.scoring import _normalize, _term_hits
-
-
-@dataclass(slots=True)
-class BidRule:
-    name: str
-    #: Casa se QUALQUER um destes termos aparecer no título ou na descrição.
-    match_any: list[str]
-    amount: float
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> BidRule:
-        return cls(
-            name=str(d.get("name", "")),
-            match_any=[str(t) for t in (d.get("match_any") or [])],
-            amount=float(d.get("amount", 0)),
-        )
+from freela.services.taxonomy import ServiceTier, WorkClass
 
 
 @dataclass(slots=True)
 class BidDecision:
     amount: float
     rule: str
-    matched_terms: list[str]
+    matched_terms: list[str] = field(default_factory=list)
     #: True quando o valor fica acima do teto anunciado pelo cliente. NÃO é um
     #: erro — é a estratégia. A UI mostra isso como informação, não como alerta.
     above_announced_range: bool = False
@@ -59,15 +50,14 @@ class BidDecision:
     review_reason: str | None = None
 
 
-def classify_and_price(
-    title: str,
-    description: str,
-    rules: list[BidRule],
+def price_for_class(
+    work_class: WorkClass,
+    amounts_by_tier: dict[str, float],
     default_amount: float,
     announced_max: float | None = None,
     hourly: bool = False,
 ) -> BidDecision:
-    """Decide o valor da proposta a partir do tipo de serviço.
+    """Decide o valor da proposta a partir da classe já detectada.
 
     Não há trava na faixa anunciada: se o valor sai acima, sai acima — é o
     posicionamento, não um bug.
@@ -90,27 +80,29 @@ def classify_and_price(
             ),
         )
 
-    haystack = _normalize(f"{title} {description}")
-
-    for rule in rules:
-        hits = _term_hits(haystack, rule.match_any)
-        if hits:
-            return BidDecision(
-                amount=rule.amount,
-                rule=rule.name,
-                matched_terms=hits,
-                above_announced_range=(
-                    announced_max is not None and rule.amount > announced_max
-                ),
-                announced_max=announced_max,
-            )
+    valor = amounts_by_tier.get(work_class.tier.value)
+    if valor is None:
+        valor, rotulo = default_amount, "Padrão"
+    else:
+        valor, rotulo = float(valor), work_class.label
 
     return BidDecision(
-        amount=default_amount,
-        rule="Padrão",
-        matched_terms=[],
-        above_announced_range=(
-            announced_max is not None and default_amount > announced_max
-        ),
+        amount=valor,
+        rule=rotulo,
+        matched_terms=list(work_class.tier_terms),
+        above_announced_range=(announced_max is not None and valor > announced_max),
         announced_max=announced_max,
     )
+
+
+#: Frase de serviço por tier, para o `%service` do template. A mensagem diz "eu
+#: sou produtor de %service", então precisa ser uma FRASE (substantivo no
+#: plural), não um adjetivo solto nem o rótulo curto da UI.
+SERVICE_PHRASES: dict[ServiceTier, str] = {
+    ServiceTier.EXPLAINER: "vídeos explicativos e animados",
+    ServiceTier.ANIMATED: "animações e motion graphics",
+    ServiceTier.INSTITUTIONAL: "vídeos institucionais",
+    ServiceTier.EDITING: "edição de vídeos",
+    ServiceTier.PERSONAL: "produções audiovisuais",
+    ServiceTier.UNKNOWN: "vídeos animados e explicativos",
+}

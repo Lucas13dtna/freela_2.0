@@ -12,18 +12,27 @@ era mais navegação do que informação.
 
 Cada transição grava a SUA data — nada é sobrescrito. É o que mantém o funil de
 [[analytics]] mensurável.
+
+E o desfecho não depende mais só de você lembrar: `sweep_auto_lost` assume a
+derrota das propostas que passaram do prazo sem notícia. Ninguém volta para
+marcar "Perdi" numa proposta de dois meses atrás, e enquanto elas ficavam
+pendentes para sempre a taxa de vitória era otimista por omissão.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlmodel import Session, select
 
 from freela.db.models import Lead, Proposal, ProposalStatus
+from freela.db.session import get_setting
 from freela.services import outbox
 from freela.services.naming import client_display_name
+
+WON = "won"
+LOST = "lost"
 
 
 @dataclass
@@ -37,16 +46,66 @@ class SentProposal:
     replied_at: datetime | None
 
 
+@dataclass
+class DecidedProposal:
+    """Uma proposta que já teve desfecho — o histórico.
+
+    Irmã de `SentProposal`, mas com o que só existe depois da decisão. Não é a
+    mesma dataclass porque as duas listas respondem perguntas diferentes: "no
+    ar" é uma caixa de entrada que você quer esvaziar, o histórico é um registro
+    que só cresce.
+    """
+
+    id: int
+    lead_title: str
+    lead_url: str
+    author: str
+    bid_amount: float
+    won_amount: float | None
+    sent_at: datetime | None
+    replied_at: datetime | None
+    outcome: str
+    outcome_at: datetime | None
+    outcome_auto: bool
+    score_at_send: int
+
+
+def _lead_of(session: Session, p: Proposal) -> Lead | None:
+    return session.get(Lead, p.lead_id)
+
+
+def _titulo(lead: Lead | None) -> str:
+    return lead.title if lead else "(lead removido)"
+
+
 def _proposal_view(session: Session, p: Proposal) -> SentProposal:
-    lead = session.get(Lead, p.lead_id)
+    lead = _lead_of(session, p)
     return SentProposal(
         id=p.id,  # type: ignore[arg-type]
-        lead_title=lead.title if lead else "(lead removido)",
+        lead_title=_titulo(lead),
         lead_url=lead.url if lead else "",
         author=client_display_name(lead.author) if lead else "",
         bid_amount=p.bid_amount,
         sent_at=p.sent_at,
         replied_at=p.replied_at,
+    )
+
+
+def _decided_view(session: Session, p: Proposal) -> DecidedProposal:
+    lead = _lead_of(session, p)
+    return DecidedProposal(
+        id=p.id,  # type: ignore[arg-type]
+        lead_title=_titulo(lead),
+        lead_url=lead.url if lead else "",
+        author=client_display_name(lead.author) if lead else "",
+        bid_amount=p.bid_amount,
+        won_amount=p.won_amount,
+        sent_at=p.sent_at,
+        replied_at=p.replied_at,
+        outcome=p.outcome or "",
+        outcome_at=p.outcome_at,
+        outcome_auto=bool(p.outcome_auto),
+        score_at_send=p.score_at_send,
     )
 
 
@@ -91,15 +150,97 @@ def mark_replied(session: Session, proposal_id: int) -> Proposal | None:
     return p
 
 
-def mark_lost(session: Session, proposal_id: int) -> Proposal | None:
+def mark_lost(session: Session, proposal_id: int, auto: bool = False) -> Proposal | None:
+    """A proposta não deu.
+
+    `auto=True` quando foi a varredura que assumiu, não você. A distinção fica
+    no banco porque é ela que permite mostrar o selo no card e separar, no
+    funil, o que você confirmou do que o app deduziu.
+    """
     p = session.get(Proposal, proposal_id)
     if p is None:
         return None
-    p.outcome = "lost"
+    p.outcome = LOST
+    p.outcome_at = datetime.now()
+    p.outcome_auto = auto
     session.add(p)
     session.commit()
     session.refresh(p)
     return p
+
+
+def sweep_auto_lost(session: Session, now: datetime | None = None) -> int:
+    """Assume a derrota das propostas que passaram do prazo. Devolve quantas.
+
+    Dois prazos, porque são duas situações diferentes: silêncio total é morte
+    anunciada, enquanto uma conversa em andamento merece prazo maior — e a
+    contagem, nesse caso, parte da ÚLTIMA resposta, não do envio. Uma
+    negociação que respondeu ontem não pode morrer por causa do dia do envio.
+
+    Só toca em proposta com `sent_at` preenchido: sem relógio não há como
+    afirmar que o prazo passou, e assumir seria inventar um fato.
+
+    É idempotente — o filtro `outcome IS NULL` garante que uma segunda passada
+    não reescreve nada.
+    """
+    if not get_setting(session, "auto_lost_enabled"):
+        return 0
+
+    dias_sem_resposta = int(get_setting(session, "auto_lost_after_days") or 0)
+    dias_com_resposta = int(get_setting(session, "auto_lost_after_days_replied") or 0)
+    if dias_sem_resposta <= 0 and dias_com_resposta <= 0:
+        return 0
+
+    agora = now or datetime.now()
+    candidatas = session.exec(
+        select(Proposal).where(
+            Proposal.status == ProposalStatus.SENT,
+            Proposal.outcome.is_(None),  # type: ignore[union-attr]
+            Proposal.sent_at.is_not(None),  # type: ignore[union-attr]
+        )
+    ).all()
+
+    marcadas = 0
+    for p in candidatas:
+        if p.replied_at is not None:
+            marco, prazo = p.replied_at, dias_com_resposta
+        else:
+            marco, prazo = p.sent_at, dias_sem_resposta
+        if prazo <= 0 or marco is None:
+            continue
+        if agora - marco < timedelta(days=prazo):
+            continue
+
+        p.outcome = LOST
+        p.outcome_at = agora
+        p.outcome_auto = True
+        session.add(p)
+        marcadas += 1
+
+    if marcadas:
+        session.commit()
+    return marcadas
+
+
+def decided(
+    session: Session, outcome: str, limit: int = 50
+) -> list[DecidedProposal]:
+    """O histórico: propostas que já tiveram desfecho, da mais recente à mais antiga.
+
+    Tem `limit` porque, ao contrário de "no ar", esta lista só cresce — e uma
+    tela que carrega 400 propostas para mostrar as 20 primeiras é uma tela que
+    fica lenta sozinha com o tempo.
+    """
+    proposals = session.exec(
+        select(Proposal)
+        .where(Proposal.outcome == outcome)
+        .order_by(
+            Proposal.outcome_at.desc(),  # type: ignore[union-attr]
+            Proposal.id.desc(),  # type: ignore[union-attr]
+        )
+        .limit(limit)
+    ).all()
+    return [_decided_view(session, p) for p in proposals]
 
 
 def mark_won(
@@ -120,13 +261,22 @@ def mark_won(
     Estarem na mesma transação é o que garante que jamais exista um contrato
     fechado sem o evento correspondente (ou o inverso). A Metrics não precisa
     estar rodando: o evento espera na fila.
+
+    É também o caminho da REVERSÃO: uma proposta perdida (inclusive uma que a
+    varredura enterrou) vira ganha aqui, sem tratamento especial — o desfecho
+    anterior é simplesmente sobrescrito, e `outcome_auto` volta a falso porque
+    agora quem decidiu foi você. O contrário não existe: uma ganha não volta
+    atrás, porque o contrato já saiu para a Metrics com chave de idempotência e
+    o contrato de ingestão não tem evento de retratação.
     """
     p = session.get(Proposal, proposal_id)
     if p is None:
         return None
 
     agora = datetime.now()
-    p.outcome = "won"
+    p.outcome = WON
+    p.outcome_at = agora
+    p.outcome_auto = False
     p.replied_at = p.replied_at or agora
     p.won_amount = budget if budget is not None else p.bid_amount
     p.won_at = agora

@@ -40,6 +40,15 @@ _LIGHTWEIGHT_MIGRATIONS: list[tuple[str, str, str]] = [
     # para a MoveSet Metrics.
     ("proposals", "won_amount", "ALTER TABLE proposals ADD COLUMN won_amount FLOAT"),
     ("proposals", "won_at", "ALTER TABLE proposals ADD COLUMN won_at DATETIME"),
+    # A data do desfecho (que faltava para as perdidas) e a marca de quem
+    # decidiu. O DEFAULT 0 importa: as propostas que já estão no banco foram
+    # decididas por você, e precisam continuar assim depois da migração.
+    ("proposals", "outcome_at", "ALTER TABLE proposals ADD COLUMN outcome_at DATETIME"),
+    (
+        "proposals",
+        "outcome_auto",
+        "ALTER TABLE proposals ADD COLUMN outcome_auto BOOLEAN DEFAULT 0",
+    ),
 ]
 
 
@@ -64,7 +73,7 @@ def init_db() -> None:
     with Session(get_engine()) as session:
         _seed_platforms(session)
         _seed_settings(session)
-        _remove_locucao_bid_rule(session)
+        _migrate_taxonomy(session)
         _migrate_queue_pacing(session)
         session.commit()
 
@@ -165,29 +174,77 @@ def _migrate_queue_pacing(session: Session) -> None:
     session.add(Setting(key="queue_pacing_migrated_v4", value=True))
 
 
-def _remove_locucao_bid_rule(session: Session) -> None:
-    """Tira a regra de preço "Locução / Narração" do `bid_rules` já gravado.
+#: Nome da regra de preço antiga -> tier da taxonomia. A tabela de preço deixou
+#: de ser uma lista ordenada de regras com léxico próprio e virou uma consulta
+#: por tier; isto preserva os valores que o Lucas já tinha ajustado.
+#:
+#: "Locução / Narração" não está aqui de propósito: ela já vinha sendo removida
+#: por uma migração anterior, e no desenho novo locução é `edicao`.
+_REGRA_ANTIGA_PARA_TIER: dict[str, str] = {
+    "Explicativo / SaaS / B2B": "explicativo",
+    "Institucional / VSL": "institucional",
+    "Animação 2D / 3D / Motion": "animado",
+    "Edição simples / Reels / Cortes": "edicao",
+}
 
-    O default no config já não a traz, mas o banco é a fonte da verdade depois
-    do primeiro seed — então uma instalação existente ainda a tem. Rodamos UMA
-    vez (guardado por marcador) para não brigar com o usuário se ele um dia
-    quiser recriá-la; se ausente, é no-op.
+#: Chaves do ranking por soma ponderada e do preço por lista de regras. Precisam
+#: SAIR do banco, não só do config: `PATCH /settings` rejeita chave desconhecida,
+#: então uma UI que ainda as reenviasse levaria 400 — e um `GET /settings`
+#: continuaria anunciando ajustes que não fazem mais nada.
+_ORFAS_TAXONOMIA = (
+    # Os cinco pesos da soma ponderada. Não há conversão possível: "afinidade
+    # vale 35 de 100" e "a classe escolhe uma banda" são modelos diferentes.
+    "score_weight_affinity",
+    "score_weight_budget",
+    "score_weight_competition",
+    "score_weight_freshness",
+    "score_weight_client",
+    # O léxico plano (forte/fraco/commodity), substituído por `taxonomy_terms`.
+    "score_strong_terms",
+    "score_weak_terms",
+    "score_commodity_terms",
+    # A tabela de regras de preço e o marcador da migração que a limpava.
+    "bid_rules",
+    "bid_rules_locucao_removed",
+)
+
+
+def _migrate_taxonomy(session: Session) -> None:
+    """Converte o ranking por soma ponderada para o ranking por bandas.
+
+    O banco é a fonte da verdade depois do primeiro seed, e `_seed_settings` NÃO
+    sobrescreve chave existente — sem esta conversão, uma instalação existente
+    ficaria com os pesos e os léxicos velhos gravados, agora ignorados em
+    silêncio, que é o pior dos dois mundos.
+
+    O que se preserva são os VALORES de proposta, que o Lucas calibra com os
+    números reais dele. Os pesos e os léxicos não se convertem — o modelo mudou.
     """
-    row = session.get(Setting, "bid_rules_locucao_removed")
-    if row is not None and row.value:
+    marcador = session.get(Setting, "taxonomy_migrated_v1")
+    if marcador is not None and marcador.value:
         return
 
     regras = session.get(Setting, "bid_rules")
     if regras is not None and isinstance(regras.value, list):
-        filtradas = [
-            r for r in regras.value
-            if not (isinstance(r, dict) and r.get("name") == "Locução / Narração")
-        ]
-        if len(filtradas) != len(regras.value):
-            regras.value = filtradas
-            session.add(regras)
+        valores = dict(config.DEFAULT_SETTINGS["bid_amounts_by_tier"])  # type: ignore[arg-type]
+        convertida = False
+        for regra in regras.value:
+            if not isinstance(regra, dict):
+                continue
+            tier = _REGRA_ANTIGA_PARA_TIER.get(str(regra.get("name", "")))
+            valor = regra.get("amount")
+            if tier and isinstance(valor, (int, float)):
+                valores[tier] = float(valor)
+                convertida = True
+        if convertida:
+            set_setting(session, "bid_amounts_by_tier", valores)
 
-    session.add(Setting(key="bid_rules_locucao_removed", value=True))
+    for chave in _ORFAS_TAXONOMIA:
+        linha = session.get(Setting, chave)
+        if linha is not None:
+            session.delete(linha)
+
+    session.add(Setting(key="taxonomy_migrated_v1", value=True))
 
 
 def _seed_platforms(session: Session) -> None:

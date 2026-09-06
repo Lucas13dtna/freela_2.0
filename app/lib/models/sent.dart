@@ -39,6 +39,77 @@ class SentProposal {
   );
 }
 
+/// Uma proposta do HISTÓRICO — já ganha ou já perdida. Espelha
+/// `DecidedProposalOut`.
+///
+/// Existe separada de [SentProposal] porque as duas listas respondem perguntas
+/// diferentes: "no ar" é uma caixa de entrada que você quer esvaziar, o
+/// histórico é um registro que só cresce. E só esta carrega o desfecho — sem
+/// [outcomeAuto] não daria para avisar que a derrota foi assumida pelo app.
+class DecidedProposal {
+  final int id;
+  final String leadTitle;
+  final String leadUrl;
+  final String author;
+  final double bidAmount;
+
+  /// O valor RENEGOCIADO, quando ganha. Costuma diferir do proposto.
+  final double? wonAmount;
+
+  final DateTime? sentAt;
+  final DateTime? repliedAt;
+
+  /// `won` ou `lost`.
+  final String outcome;
+  final DateTime? outcomeAt;
+
+  /// True quando foi a varredura por tempo que assumiu a derrota, não você.
+  final bool outcomeAuto;
+
+  final int scoreAtSend;
+
+  const DecidedProposal({
+    required this.id,
+    required this.leadTitle,
+    required this.leadUrl,
+    required this.author,
+    required this.bidAmount,
+    required this.wonAmount,
+    required this.sentAt,
+    required this.repliedAt,
+    required this.outcome,
+    required this.outcomeAt,
+    required this.outcomeAuto,
+    required this.scoreAtSend,
+  });
+
+  factory DecidedProposal.fromJson(Map<String, dynamic> j) => DecidedProposal(
+    id: j['id'] as int,
+    leadTitle: j['lead_title'] as String? ?? '',
+    leadUrl: j['lead_url'] as String? ?? '',
+    author: j['author'] as String? ?? '',
+    bidAmount: (j['bid_amount'] as num?)?.toDouble() ?? 0,
+    wonAmount: (j['won_amount'] as num?)?.toDouble(),
+    sentAt: j['sent_at'] == null
+        ? null
+        : DateTime.tryParse(j['sent_at'] as String),
+    repliedAt: j['replied_at'] == null
+        ? null
+        : DateTime.tryParse(j['replied_at'] as String),
+    outcome: j['outcome'] as String? ?? '',
+    outcomeAt: j['outcome_at'] == null
+        ? null
+        : DateTime.tryParse(j['outcome_at'] as String),
+    outcomeAuto: j['outcome_auto'] as bool? ?? false,
+    scoreAtSend: (j['score_at_send'] as num?)?.toInt() ?? 0,
+  );
+
+  bool get isWon => outcome == 'won';
+
+  /// O que de fato entrou: o renegociado quando existe, senão o proposto.
+  double get amount => wonAmount ?? bidAmount;
+}
+
 /// O funil de conversão das propostas.
 ///
 /// Ficou neste app (e não foi para a Metrics) porque mede a MÁQUINA DE
@@ -51,6 +122,12 @@ class Funnel {
   final int won;
   final int lost;
   final int pending;
+
+  /// Quantas das [lost] a varredura por tempo assumiu, em vez de você ter
+  /// confirmado. A taxa de vitória melhora quando o app deduz derrotas — e um
+  /// número que melhora assim precisa poder dizer de onde veio.
+  final int lostAuto;
+
   final double replyRate;
   final double winRate;
 
@@ -64,6 +141,7 @@ class Funnel {
     required this.won,
     required this.lost,
     required this.pending,
+    required this.lostAuto,
     required this.replyRate,
     required this.winRate,
     required this.winRateDecided,
@@ -75,6 +153,7 @@ class Funnel {
     won: (j['won'] as num?)?.toInt() ?? 0,
     lost: (j['lost'] as num?)?.toInt() ?? 0,
     pending: (j['pending'] as num?)?.toInt() ?? 0,
+    lostAuto: (j['lost_auto'] as num?)?.toInt() ?? 0,
     replyRate: (j['reply_rate'] as num?)?.toDouble() ?? 0,
     winRate: (j['win_rate'] as num?)?.toDouble() ?? 0,
     winRateDecided: (j['win_rate_decided'] as num?)?.toDouble() ?? 0,

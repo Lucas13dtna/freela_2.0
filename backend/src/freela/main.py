@@ -50,12 +50,20 @@ async def lifespan(app: FastAPI):
     from sqlmodel import Session
 
     from freela.db.session import get_engine
+    from freela.services.followup import sweep_auto_lost
     from freela.services.queue import recover_orphaned_sends
 
     with Session(get_engine()) as session:
         n = recover_orphaned_sends(session)
         if n:
             log.warning("%d envio(s) interrompido(s) marcado(s) para revisão", n)
+
+        # Assume a derrota do que passou do prazo sem notícia. Roda também em
+        # `GET /sent`, que é onde ela quase sempre acontece; aqui é para o caso
+        # do app ficar aberto por dias sem ninguém abrir a aba Fila.
+        perdidas = sweep_auto_lost(session)
+        if perdidas:
+            log.info("%d proposta(s) marcada(s) como perdida por tempo", perdidas)
 
     yield
     # O navegador é caro de largar aberto: fecha explicitamente. O v1 dependia

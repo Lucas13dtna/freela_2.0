@@ -156,87 +156,280 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # (`platforms.fee_percent`). Fica em 0; é configurável caso um dia mude.
     "tax_percent": 0.0,
     # ------------------------------------------------------------------
-    # Meta de receita: o controle que adapta a seletividade do app.
+    # PERDA AUTOMÁTICA.
     #
-    # A capacidade do Lucas não se mede em número de projetos — depende do TIPO
-    # de trabalho. Vídeo explicativo animado de valor alto permite ser seletivo;
-    # edição simples obriga a volume. Então o app olha quanto falta para a meta
-    # do mês e decide sozinho o quanto abrir a rede.
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
-    # Pesos do lead scoring (somam 100).
+    # O desfecho era 100% manual, e ninguém volta para marcar "Perdi" numa
+    # proposta de dois meses atrás. O resultado é que elas ficavam em
+    # `outcome = None` para sempre, e como a taxa de vitória é
+    # `ganhas / (ganhas + perdidas)`, o denominador nunca crescia — a taxa
+    # ficava otimista por omissão, não por mérito.
     #
-    # Afinidade pesa mais que orçamento porque, na Workana, a FAIXA DE VALOR É
-    # MAJORITARIAMENTE FICÇÃO — clientes anunciam "R$ 2.500-5.000" e querem pagar
-    # R$ 100. O tipo de trabalho é sinal confiável; o valor anunciado não é.
+    # Dois prazos porque são duas situações diferentes. Silêncio total é morte
+    # anunciada; uma conversa em andamento merece prazo maior, e enterrá-la
+    # junto com as ignoradas distorceria a taxa para o outro lado.
     # ------------------------------------------------------------------
-    "score_weight_affinity": 35,
-    "score_weight_budget": 20,
-    "score_weight_competition": 20,
-    "score_weight_freshness": 15,
-    "score_weight_client": 10,
-    # ------------------------------------------------------------------
-    # Afinidade: termos FORTES vs FRACOS.
+    "auto_lost_enabled": True,
+    #: O cliente nunca respondeu. Conta a partir do envio.
+    "auto_lost_after_days": 21,
+    #: Houve resposta. Conta a partir da ÚLTIMA resposta, não do envio.
+    "auto_lost_after_days_replied": 45,
+    # ==================================================================
+    # CLASSIFICAÇÃO E RANKING
     #
-    # A lição dos dados reais: a Workana etiqueta quase todo projeto de vídeo com
-    # "Animação / Motion Graphics / After Effects" — inclusive edição de gameplay.
-    # Esses termos são FRACOS: aparecem em tudo e não discriminam.
+    # O ranking anterior era uma soma ponderada em que o TIPO DE TRABALHO valia
+    # 35 e as circunstâncias (orçamento, concorrência, frescor, cliente) valiam
+    # 65 somadas. Um casamento recém-publicado, sem concorrência e com cliente
+    # 5★ passava na frente de um explicativo de SaaS de 8 horas atrás. A
+    # penalidade de commodity existia, mas mexia só nos 35 da afinidade.
     #
-    # O que realmente separa o trabalho premium do Lucas são termos de NEGÓCIO —
-    # SaaS, B2B, plataforma, CRM — e de FORMATO — explicativo, demonstrativo.
-    # Estes valem muito, e valem tanto no título quanto na descrição.
+    # Agora a CLASSE do trabalho escolhe uma BANDA (piso e teto de score), e as
+    # circunstâncias só decidem a posição dentro dela. Ver `services/scoring.py`.
+    # ==================================================================
+
     # ------------------------------------------------------------------
-    # Podados após checar contra os leads reais: "plataforma" casava em
-    # "plataformas de redes sociais" e "demo" dentro de "demonstração de
-    # gameplay". Termos ambíguos geram falso positivo silencioso — o pior tipo,
-    # porque sobem um lead ruim sem que ninguém perceba.
-    "score_strong_terms": [
-        "saas",
-        "b2b",
-        "explicativo",
-        "explainer",
-        "demonstrativo",
-        "institucional",
-        "software",
-        "sistema",
-        "aplicativo",
-        "crm",
-        "erp",
-        "startup",
-        "fintech",
-        "onboarding",
-        "vsl",
-        "whiteboard",
-        "infográfico",
-        "motion graphics",
+    # Léxico da taxonomia: que TIPO de vídeo é.
+    #
+    # A hierarquia é a do Lucas: explicativo > animado > institucional > edição,
+    # e "pessoal" no fundo. A detecção percorre nessa ordem e para na primeira
+    # classe que casar — um "vídeo institucional animado" é um animado.
+    #
+    # Termos podados após checar contra leads reais, e a poda continua valendo:
+    # "plataforma" casava em "plataformas de redes sociais" e "demo" dentro de
+    # "demonstração de gameplay". Termo ambíguo gera falso positivo silencioso —
+    # o pior tipo, porque sobe um lead ruim sem que ninguém perceba.
+    # ------------------------------------------------------------------
+    "taxonomy_terms": {
+        # O trabalho ideal: explicar um produto de software para quem vai
+        # vendê-lo. É o que paga melhor e o que ele quer fazer.
+        "explicativo": [
+            "saas",
+            "b2b",
+            "explicativo",
+            "explainer",
+            "demonstrativo",
+            "demonstração do produto",
+            "software",
+            "sistema de gestão",
+            # "aplicativo"/"app" ficam DE FORA, e a lição é antiga: casavam em
+            # qualquer briefing que mencionasse um app de passagem, e uma
+            # animação de 6 segundos virava um explicativo de R$ 1.500.
+            "crm",
+            "erp",
+            "startup",
+            "fintech",
+            "onboarding",
+            "whiteboard",
+            "tutorial do produto",
+            "como funciona",
+        ],
+        # Animação sem contexto de produto. Vale mais que institucional porque é
+        # o ofício dele; a Workana etiqueta muita coisa assim, então estes
+        # termos NÃO decidem sozinhos quando aparecem só nas skills.
+        "animado": [
+            "animação",
+            "animado",
+            "animation",
+            "animated",
+            "motion graphics",
+            "motion design",
+            "motion",
+            "2d",
+            "3d",
+            "after effects",
+            "personagem animado",
+            "ilustração animada",
+        ],
+        "institucional": [
+            "institucional",
+            "corporativo",
+            "vsl",
+            "infográfico",
+            "apresentação da empresa",
+            "vídeo de vendas",
+            "treinamento",
+        ],
+        # O que ele faz quando precisa de volume. Não é o trabalho premium.
+        "edicao": [
+            "edição",
+            "editar",
+            "reels",
+            "tiktok",
+            "shorts",
+            "corte",
+            "cortes",
+            "legenda",
+            "legendas",
+            "captação",
+            "videografia",
+            "head talking",
+            "narração",
+            "locução",
+            "podcast",
+        ],
+        # O fundo do ranking. Estes vetam tudo o mais, a menos que haja
+        # evidência LEXICAL de empresa no mesmo texto — "vídeo para o evento da
+        # nossa empresa" não pode afundar por causa da palavra "evento".
+        #
+        # "evento" ficou DE FORA de propósito: sozinho é ambíguo demais
+        # (evento corporativo é institucional), e o eixo de público já resolve.
+        "pessoal": [
+            "casamento",
+            "noivos",
+            "noiva",
+            "aniversário",
+            "formatura",
+            "festa",
+            "convite animado",
+            "anime",
+            "animes",
+            "mangá",
+            "otaku",
+            "tcc",
+            "trabalho de faculdade",
+            "monografia",
+            "gameplay",
+            "vlog",
+            "homenagem",
+            "memorial",
+            "presente surpresa",
+            "projeto pessoal",
+        ],
+    },
+    # ------------------------------------------------------------------
+    # Léxico do público: EMPRESA ou PESSOA FÍSICA.
+    #
+    # A Workana não expõe esse campo em lugar nenhum — nem na listagem, nem no
+    # dossiê do cliente. É inferido do briefing. O lado com mais sinais vence;
+    # sem sinal nenhum o resultado é "indefinido" e o lead cai numa banda
+    # neutra. NÃO chutar aqui: a descrição da listagem vem truncada pela
+    # Workana, então ausência de sinal quase sempre quer dizer "não li o
+    # briefing inteiro", não "é pessoa física".
+    # ------------------------------------------------------------------
+    "taxonomy_business_terms": [
+        "nossa empresa",
+        "nosso produto",
+        "nossa startup",
+        "nossa plataforma",
+        "nossa marca",
+        "nossa agência",
+        "nosso aplicativo",
+        "nosso app",
+        "nosso sistema",
+        "nosso software",
+        "nosso saas",
+        "nosso serviço",
+        "nossos serviços",
+        "nossos clientes",
+        "nosso time",
+        "nossa equipe",
+        "somos uma",
+        "somos um",
+        "nossa loja",
+        "nossa clínica",
+        "nossa escola",
+        "ltda",
+        "cnpj",
+        "e-commerce",
+        "ecommerce",
+        "franquia",
+        "escritório",
+        "consultoria",
+        "empresa",
     ],
-    "score_weak_terms": [
-        "animação",
-        "animado",
-        "animation",
-        "motion",
-        "2d",
-        "3d",
-        "after effects",
-        "vídeo animado",
+    "taxonomy_person_terms": [
+        "meu casamento",
+        "nosso casamento",
+        "meu aniversário",
+        "minha formatura",
+        "meu tcc",
+        "meu canal",
+        "meu perfil",
+        "minha noiva",
+        "meu noivo",
+        "para mim",
+        "projeto pessoal",
+        "uso pessoal",
+        "presente",
+        "surpresa",
+        "minha família",
+        "meu amigo",
+        "minha amiga",
     ],
-    # O que ele faz quando precisa de volume, mas não é o trabalho premium.
-    "score_commodity_terms": [
-        "reels",
-        "tiktok",
-        "shorts",
-        "corte",
-        "cortes",
-        "legenda",
-        "gameplay",
-        "captação",
-        "videografia",
-        "head talking",
-        "narração",
-        "locução",
-        "casamento",
-        "evento",
+    # O cenário ideal do Lucas: empresa lançando ou apresentando um produto.
+    # Não muda a banda — empurra o lead para o topo DA banda dele.
+    "taxonomy_launch_terms": [
+        "lançamento",
+        "lançar",
+        "lançando",
+        "novo produto",
+        "apresentar o produto",
+        "apresentar nosso",
+        "estamos lançando",
+        "vamos lançar",
+        "captação de investimento",
+        "investidores",
+        "pitch",
     ],
+    # ------------------------------------------------------------------
+    # BANDAS DE SCORE: "tier:publico" -> [piso, teto].
+    #
+    # A classe do trabalho define o piso e o teto; frescor, concorrência,
+    # cliente e orçamento só decidem a posição DENTRO da banda. É isso que faz
+    # a hierarquia valer "independente das outras métricas".
+    #
+    # DUAS garantias são ABSOLUTAS, e é por elas que a tabela existe:
+    #
+    #   1. `explicativo:empresa` começa em 82, acima do TETO de todas as outras
+    #      (o maior é 80). O trabalho ideal — explicativo animado para uma
+    #      empresa lançando um SaaS — fica no topo mesmo velho, concorrido e mal
+    #      pago. Foi o pedido literal: "a melhor métrica, independente das
+    #      outras".
+    #   2. `pessoal` termina em 18, abaixo do PISO de todas as outras (o menor é
+    #      20). Casamento, anime e TCC não sobem por estarem fresquinhos.
+    #
+    # No MEIO da tabela as bandas se sobrepõem de propósito. "Empresa > pessoa"
+    # e "animado > edição" não podem ser as duas absolutas ao mesmo tempo: um
+    # ordenamento total das duas regras esmagaria as bandas do meio até elas
+    # ficarem estreitas demais para as circunstâncias importarem. A regra que
+    # vale: o TIPO domina dentro do mesmo público, o PÚBLICO domina dentro do
+    # mesmo tipo, e nos cruzamentos as circunstâncias desempatam.
+    # ------------------------------------------------------------------
+    "score_bands": {
+        "explicativo:empresa": [82, 100],
+        "explicativo:indefinido": [66, 80],
+        "explicativo:pessoa": [48, 62],
+        "animado:empresa": [58, 74],
+        "animado:indefinido": [46, 60],
+        "animado:pessoa": [32, 44],
+        "institucional:empresa": [50, 64],
+        "institucional:indefinido": [38, 50],
+        "institucional:pessoa": [26, 38],
+        "edicao:empresa": [28, 42],
+        "edicao:indefinido": [22, 34],
+        "edicao:pessoa": [20, 26],
+        "indefinido:empresa": [36, 48],
+        "indefinido:indefinido": [26, 40],
+        "indefinido:pessoa": [20, 30],
+        # Casamento, anime, TCC, aniversário. O público não importa: o teto é o
+        # mesmo, e é baixo. Continuam VISÍVEIS na lista — o score prioriza, não
+        # barra —, só que no fundo e com selo no card.
+        "pessoal:empresa": [0, 18],
+        "pessoal:indefinido": [0, 18],
+        "pessoal:pessoa": [0, 18],
+    },
+    # ------------------------------------------------------------------
+    # Peso RELATIVO dos modificadores, dentro da banda.
+    #
+    # O orçamento é o menor de propósito: os clientes publicam o valor que a
+    # plataforma sugere e não se prendem a ele. Numa banda de ~25 pontos, ele
+    # vale ~2 pontos — entra, mas não reordena a lista.
+    # ------------------------------------------------------------------
+    "score_modifier_weights": {
+        "frescor": 35,
+        "concorrencia": 30,
+        "cliente": 20,
+        "orcamento": 15,
+    },
     # ------------------------------------------------------------------
     # Orçamento: só o PISO importa.
     #
@@ -248,7 +441,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     #: Abaixo disso, o trabalho não compensa.
     "min_acceptable_price": 250.0,
     # ------------------------------------------------------------------
-    # VALOR DA PROPOSTA — tabela por tipo de serviço.
+    # VALOR DA PROPOSTA — por tier da taxonomia.
     #
     # O valor NÃO é um orçamento: é renegociado e reproposto antes de fechar
     # (o template do Lucas já avisa isso ao cliente). E NÃO é travado na faixa
@@ -256,75 +449,26 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # que o cliente publicou, porque clientes pedem barato demais nesse trabalho
     # e ele não compete por preço ali. Quem não pode pagar se auto-elimina.
     #
-    # A PRIMEIRA regra que casar vence — por isso as premium vêm primeiro.
+    # A ordem do PREÇO não é a do RANKING: institucional custa mais que animado,
+    # embora animado ranqueie acima. O ranking mede o quanto ele quer o
+    # trabalho; o preço mede a âncora de mercado daquele tipo de vídeo.
     #
     # ⚠️ OS VALORES ABAIXO SÃO UM PONTO DE PARTIDA, derivados do histórico
     #    (mediana R$ 300, p90 R$ 1.200). O Lucas precisa ajustá-los nos Ajustes
     #    com os números reais dele.
     # ------------------------------------------------------------------
-    "bid_rules": [
-        {
-            "name": "Explicativo / SaaS / B2B",
-            # "aplicativo" foi REMOVIDO: casava em qualquer briefing que
-            # mencionasse um app de passagem, e uma animação de 6 segundos
-            # virava um explicativo de R$ 1.500.
-            "match_any": [
-                "saas",
-                "b2b",
-                "explicativo",
-                "explainer",
-                "demonstrativo",
-                "software",
-                "sistema de gestão",
-                "crm",
-                "erp",
-                "startup",
-                "fintech",
-                "onboarding",
-                "whiteboard",
-            ],
-            "amount": 1500.0,
-        },
-        {
-            "name": "Institucional / VSL",
-            "match_any": ["institucional", "vsl", "infográfico"],
-            "amount": 1200.0,
-        },
-        {
-            "name": "Animação 2D / 3D / Motion",
-            "match_any": [
-                "animação",
-                "animado",
-                "motion graphics",
-                "motion",
-                "2d",
-                "3d",
-                "after effects",
-            ],
-            "amount": 900.0,
-        },
-        {
-            "name": "Edição simples / Reels / Cortes",
-            "match_any": [
-                "reels",
-                "tiktok",
-                "shorts",
-                "corte",
-                "cortes",
-                "legenda",
-                "gameplay",
-                "captação",
-                "videografia",
-                "head talking",
-                "edição",
-            ],
-            "amount": 400.0,
-        },
-    ],
-    #: Usado quando nenhuma regra casa.
+    "bid_amounts_by_tier": {
+        "explicativo": 1500.0,
+        "institucional": 1200.0,
+        "animado": 900.0,
+        "edicao": 400.0,
+        "pessoal": 400.0,
+        "indefinido": 600.0,
+    },
+    #: Usado quando o tier não tem valor configurado.
     "bid_default_amount": 600.0,
-    # Frescor: um lead perde metade do valor deste componente a cada N horas.
+    # Frescor: um lead perde metade do valor deste modificador a cada N horas.
     "score_freshness_halflife_hours": 6.0,
-    # Concorrência: acima deste número de propostas, o componente zera.
+    # Concorrência: acima deste número de propostas, o modificador zera.
     "score_competition_saturation": 20,
 }

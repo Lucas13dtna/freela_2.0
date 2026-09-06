@@ -217,6 +217,18 @@ class Proposal(SQLModel, table=True):
     #: Desfecho da proposta, para o funil de conversão. None = ainda pendente.
     #: "won" quando virou contrato, "lost" quando não deu.
     outcome: str | None = None
+    #: Quando o desfecho foi registrado — para ganha E para perdida.
+    #:
+    #: Faltava: `mark_lost` não gravava data nenhuma, embora o cabeçalho do
+    #: followup prometesse que "cada transição grava a SUA data". Sem isto,
+    #: "quando perdi" era irrecuperável e o histórico não tinha por onde ordenar.
+    #: `won_at` continua existindo à parte porque o payload do outbox depende
+    #: dele (`dates.hired_at`), e mexer nisso reingeriria contratos na Metrics.
+    outcome_at: datetime | None = None
+    #: True quando foi o APP que assumiu a derrota pelo tempo decorrido, não
+    #: você. Sem esta distinção, "eu decidi" e "o app chutou" ficam iguais no
+    #: banco — e reverter uma perda automática vira adivinhação.
+    outcome_auto: bool = False
 
     #: Registro MÍNIMO do contrato fechado. O contrato em si — dinheiro,
     #: entregas, parcelas — vive na MoveSet Metrics, não aqui; estes dois campos

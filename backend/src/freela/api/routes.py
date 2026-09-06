@@ -18,6 +18,7 @@ from freela.api.schemas import (
     BrowserStatus,
     DraftRequest,
     EnqueueRequest,
+    DecidedProposalOut,
     FunnelOut,
     LeadOut,
     OutboxStatusOut,
@@ -58,7 +59,11 @@ router = APIRouter()
 
 def _to_out(session: Session, lead: Lead) -> LeadOut:
     platform = session.get(Platform, lead.platform_id)
-    bid = strategy.price_for(session, lead)
+    # Uma classificação só por lead: o preço e a frase do `%service` saem dela.
+    # Antes cada um reclassificava o mesmo texto por conta própria — três
+    # varreduras de léxico por lead, e duas listas de termos que já divergiam.
+    work_class = strategy.classify_lead(session, lead)
+    bid = strategy.price_for(session, lead, work_class)
     return LeadOut(
         id=lead.id,  # type: ignore[arg-type]
         platform=platform.name if platform else "?",
@@ -87,7 +92,7 @@ def _to_out(session: Session, lead: Lead) -> LeadOut:
         bid_needs_review=bid.needs_review,
         bid_review_reason=bid.review_reason,
         budget_hourly=lead.budget_hourly,
-        default_message=render_message(session, lead),
+        default_message=render_message(session, lead, work_class),
         status=lead.status,
         auto_rejected_reason=lead.auto_rejected_reason,
         first_seen_at=lead.first_seen_at,
@@ -153,6 +158,13 @@ def dismiss_lead(lead_id: int, session: Session = Depends(get_session)):
 
 @router.get("/sent", response_model=SentOut)
 def read_sent(session: Session = Depends(get_session)):
+    # A varredura roda AQUI, e não num scheduler, porque não existe scheduler
+    # neste app — a única task de background é o drainer, e ele só nasce quando
+    # você clica. Esta é a rota que a aba Fila busca ao abrir e depois de cada
+    # ação de desfecho, então na prática a varredura acontece toda vez que você
+    # olha para o assunto. É idempotente: `outcome IS NULL` filtra o resto.
+    followup.sweep_auto_lost(session)
+
     f = analytics.funnel(session)
     return SentOut(
         proposals=[SentProposalOut(**vars(x)) for x in followup.sent_awaiting_outcome(session)],
@@ -160,10 +172,39 @@ def read_sent(session: Session = Depends(get_session)):
         # dashboard ele não teria onde aparecer.
         funnel=FunnelOut(
             sent=f.sent, replied=f.replied, won=f.won, lost=f.lost, pending=f.pending,
+            lost_auto=f.lost_auto,
             reply_rate=round(f.reply_rate, 1), win_rate=round(f.win_rate, 1),
             win_rate_decided=round(f.win_rate_decided, 1),
         ),
     )
+
+
+# ⚠️ ESTA ROTA PRECISA VIR ANTES de `/proposals/{proposal_id}`.
+#
+# O FastAPI casa por PADRÃO de caminho, na ordem de declaração, e só depois
+# valida os tipos — então `/proposals/decided` também casa com
+# `/proposals/{proposal_id}` (com `proposal_id="decided"`). Declarada depois,
+# esta rota fica inalcançável, e o sintoma é traiçoeiro: em vez de 404, a UI
+# recebe **405 Method Not Allowed**, porque o caminho casou e o método não.
+# "Method Not Allowed" não sugere nada sobre ordem de rotas.
+#
+# `test_rotas.py` trava isso.
+@router.get("/proposals/decided", response_model=list[DecidedProposalOut])
+def read_decided(
+    outcome: str = "won", limit: int = 50, session: Session = Depends(get_session)
+):
+    """O histórico: propostas que já tiveram desfecho, da mais recente à mais antiga.
+
+    Fica FORA de `/sent` de propósito. `/sent` é uma caixa de entrada que você
+    quer esvaziar e cabe inteira na resposta; o histórico só cresce, e juntar os
+    dois faria a tela da Fila carregar o passado inteiro para mostrar o presente.
+    """
+    if outcome not in (followup.WON, followup.LOST):
+        raise HTTPException(status_code=400, detail="outcome deve ser 'won' ou 'lost'")
+    return [
+        DecidedProposalOut(**vars(x))
+        for x in followup.decided(session, outcome, limit=max(1, min(limit, 200)))
+    ]
 
 
 @router.post("/proposals/{proposal_id}/replied")
@@ -175,7 +216,9 @@ async def proposal_replied(proposal_id: int, session: Session = Depends(get_sess
 
 @router.post("/proposals/{proposal_id}/lost")
 async def proposal_lost(proposal_id: int, session: Session = Depends(get_session)):
-    if followup.mark_lost(session, proposal_id) is None:
+    # `auto=False`: quem clicou foi você, e isso fica registrado — é o que
+    # separa, no funil e no card, a derrota confirmada da assumida.
+    if followup.mark_lost(session, proposal_id, auto=False) is None:
         raise HTTPException(status_code=404, detail="proposta não encontrada")
     return {"ok": True}
 

@@ -122,16 +122,45 @@ class Lead {
     return (orc?['piso_estimado'] as num?)?.toDouble();
   }
 
-  List<String> get strongTerms {
-    final af = scoreBreakdown['afinidade'] as Map?;
-    final t = (af?['fortes_no_titulo'] as List?)?.cast<String>() ?? const [];
-    final d = (af?['fortes_na_descricao'] as List?)?.cast<String>() ?? const [];
-    return {...t, ...d}.toList();
-  }
+  Map<String, dynamic> get _classe =>
+      (scoreBreakdown['classe'] as Map?)?.cast<String, dynamic>() ?? const {};
 
-  bool get isCommodity {
-    final af = scoreBreakdown['afinidade'] as Map?;
-    return ((af?['commodity_no_titulo'] as List?) ?? const []).isNotEmpty;
+  /// A chave estável do tipo de trabalho: `explicativo`, `animado`,
+  /// `institucional`, `edicao`, `pessoal`, `indefinido`. Use isto para
+  /// comparar; `workTierLabel` é só o texto na tela.
+  String get workTier => _classe['tipo'] as String? ?? 'indefinido';
+
+  /// O rótulo bonito, já pronto pelo backend — a UI não remonta a tradução.
+  String get workTierLabel => _classe['rotulo'] as String? ?? 'Indefinido';
+
+  /// `empresa` | `pessoa` | `indefinido`. A Workana não expõe esse campo; o
+  /// backend infere do briefing, e "indefinido" é uma resposta legítima —
+  /// a descrição da listagem vem truncada.
+  String get audience => _classe['publico'] as String? ?? 'indefinido';
+
+  bool get isForBusiness => audience == 'empresa';
+
+  /// Casamento, anime, TCC, aniversário. Ficam no fundo da lista, mas
+  /// continuam visíveis: o score prioriza, não barra.
+  bool get isPersonalProject => workTier == 'pessoal';
+
+  /// Empresa lançando ou apresentando um produto — o cenário ideal.
+  bool get hasLaunchSignal => _classe['lancamento'] == true;
+
+  /// Os termos que decidiram a classificação. É a justificativa que o card
+  /// mostra: você vê POR QUE o lead pontuou o que pontuou.
+  List<String> get tierTerms =>
+      (_classe['termos_tipo'] as List?)?.cast<String>() ?? const [];
+
+  List<String> get audienceTerms =>
+      (_classe['termos_publico'] as List?)?.cast<String>() ?? const [];
+
+  /// O piso e o teto da banda desta classe. Nenhuma circunstância tira o lead
+  /// daqui — é isso que faz a hierarquia valer.
+  (double, double)? get scoreBand {
+    final b = _classe['banda'] as List?;
+    if (b == null || b.length != 2) return null;
+    return ((b[0] as num).toDouble(), (b[1] as num).toDouble());
   }
 
   /// Há quanto tempo o projeto foi publicado. Frescor é a alavanca nº1.

@@ -6,12 +6,37 @@ import '../../core/providers.dart';
 import '../../core/theme.dart';
 import 'settings_screen.dart';
 
+/// Os tipos de trabalho, na ORDEM DE VALOR do ranking, com o que cada um
+/// significa. As chaves espelham os valores do enum `ServiceTier` do backend.
+///
+/// A ordem aqui é a do RANKING, não a do preço — e é de propósito que elas não
+/// coincidam: institucional custa mais que animado, embora animado ranqueie
+/// acima. O ranking mede o quanto o Lucas quer o trabalho; o preço mede a
+/// âncora de mercado daquele tipo de vídeo. A legenda abaixo diz isso na tela,
+/// para que a inversão não pareça um bug quando ele estiver editando.
+const _kTiers = <String, (String, String)>{
+  'explicativo': (
+    'Explicativo / SaaS',
+    'Explicar um produto de software. O trabalho ideal.',
+  ),
+  'animado': ('Animado', 'Animação e motion sem contexto de produto.'),
+  'institucional': ('Institucional', 'Apresentação de empresa, VSL, treinamento.'),
+  'edicao': ('Edição', 'Reels, cortes, legendas. Trabalho de volume.'),
+  'indefinido': ('Indefinido', 'Quando o app não conseguiu classificar.'),
+  'pessoal': ('Pessoal', 'Casamento, anime, TCC. Fundo do ranking.'),
+};
+
 /// Preços por tipo de serviço.
 ///
 /// IMPORTANTE: os valores que vieram no app são ESTIMATIVA (derivados do
-/// histórico do Lucas). Ele precisa corrigir com os números reais dele. A regra
-/// classifica o projeto pelo título/descrição; a PRIMEIRA que casa vence, por
-/// isso a ordem importa (as premium vêm primeiro).
+/// histórico do Lucas). Ele precisa corrigir com os números reais dele.
+///
+/// Este editor já foi uma lista de REGRAS, cada uma com o próprio conjunto de
+/// termos, em que a primeira que casasse vencia. Isso deu duas classificações
+/// independentes do mesmo texto — uma para o ranking, outra para o preço — e
+/// elas divergiam em silêncio. Agora a classificação é uma só, e aqui se edita
+/// apenas o VALOR de cada tipo; os termos vivem em `taxonomy_terms`, no
+/// backend.
 class BidRulesEditor extends ConsumerStatefulWidget {
   const BidRulesEditor({super.key});
 
@@ -20,42 +45,44 @@ class BidRulesEditor extends ConsumerStatefulWidget {
 }
 
 class _BidRulesEditorState extends ConsumerState<BidRulesEditor> {
-  List<Map<String, dynamic>>? _rules;
+  bool _carregado = false;
   final _defaultCtrl = TextEditingController();
-  final Map<int, TextEditingController> _amountCtrls = {};
+  final Map<String, TextEditingController> _ctrls = {};
 
   @override
   void dispose() {
     _defaultCtrl.dispose();
-    for (final c in _amountCtrls.values) {
+    for (final c in _ctrls.values) {
       c.dispose();
     }
     super.dispose();
   }
 
   void _load(Map<String, dynamic> settings) {
-    if (_rules != null) return;
-    _rules = ((settings['bid_rules'] as List?) ?? [])
-        .map((e) => (e as Map).cast<String, dynamic>())
-        .toList();
-    for (var i = 0; i < _rules!.length; i++) {
-      _amountCtrls[i] = TextEditingController(
-        text: (_rules![i]['amount'] as num?)?.toStringAsFixed(0) ?? '0',
+    if (_carregado) return;
+    _carregado = true;
+
+    final valores =
+        (settings['bid_amounts_by_tier'] as Map?)?.cast<String, dynamic>() ??
+        const {};
+    for (final tier in _kTiers.keys) {
+      _ctrls[tier] = TextEditingController(
+        text: (valores[tier] as num?)?.toStringAsFixed(0) ?? '0',
       );
     }
     _defaultCtrl.text =
         (settings['bid_default_amount'] as num?)?.toStringAsFixed(0) ?? '600';
   }
 
+  double _num(TextEditingController c, double fallback) =>
+      double.tryParse(c.text.replaceAll(',', '.')) ?? fallback;
+
   Future<void> _save() async {
-    for (var i = 0; i < _rules!.length; i++) {
-      _rules![i]['amount'] =
-          double.tryParse(_amountCtrls[i]!.text.replaceAll(',', '.')) ?? 0;
-    }
     await saveSettings(context, ref, {
-      'bid_rules': _rules,
-      'bid_default_amount':
-          double.tryParse(_defaultCtrl.text.replaceAll(',', '.')) ?? 600,
+      'bid_amounts_by_tier': {
+        for (final tier in _kTiers.keys) tier: _num(_ctrls[tier]!, 0),
+      },
+      'bid_default_amount': _num(_defaultCtrl, 600),
     });
   }
 
@@ -68,33 +95,31 @@ class _BidRulesEditorState extends ConsumerState<BidRulesEditor> {
     return SettingsCard(
       title: 'Preços por tipo de serviço',
       subtitle:
-          'O valor sugerido ao enfileirar, pelo tipo de projeto. É só sugestão — '
-          'você sempre ajusta na hora. ATENÇÃO: estes valores começaram como '
-          'estimativa; corrija com os seus números reais.',
+          'O valor sugerido ao enfileirar, pelo tipo de projeto detectado. É só '
+          'sugestão — você sempre ajusta na hora. ATENÇÃO: estes valores '
+          'começaram como estimativa; corrija com os seus números reais.',
       children: [
-        for (var i = 0; i < _rules!.length; i++) _ruleRow(i),
+        for (final e in _kTiers.entries)
+          _linha(tier: e.key, nome: e.value.$1, descricao: e.value.$2),
         const Divider(height: 28),
         Row(
           children: [
-            SizedBox(
-              width: 130,
-              child: TextField(
-                controller: _defaultCtrl,
-                keyboardType: TextInputType.number,
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-                ],
-                decoration: const InputDecoration(prefixText: 'R\$ '),
-              ),
-            ),
+            SizedBox(width: 130, child: _campo(_defaultCtrl, dense: false)),
             const SizedBox(width: 14),
             const Expanded(
               child: Text(
-                'Valor padrão (quando nenhuma regra casa)',
+                'Valor padrão (quando o tipo não tem valor configurado)',
                 style: TextStyle(fontSize: 13, color: AppColors.textMuted),
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'A ordem acima é a do RANKING. O preço não segue a mesma ordem, e '
+          'está certo: institucional costuma pagar mais que uma animação '
+          'avulsa, mesmo aparecendo mais abaixo na lista.',
+          style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
         ),
         const SizedBox(height: 16),
         Align(
@@ -108,35 +133,31 @@ class _BidRulesEditorState extends ConsumerState<BidRulesEditor> {
     );
   }
 
-  Widget _ruleRow(int i) {
-    final rule = _rules![i];
-    final terms = (rule['match_any'] as List?)?.cast<String>() ?? const [];
+  Widget _campo(TextEditingController c, {bool dense = true}) => TextField(
+    controller: c,
+    keyboardType: TextInputType.number,
+    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+    decoration: InputDecoration(prefixText: 'R\$ ', isDense: dense),
+  );
+
+  Widget _linha({
+    required String tier,
+    required String nome,
+    required String descricao,
+  }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            width: 130,
-            child: TextField(
-              controller: _amountCtrls[i],
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-              ],
-              decoration: const InputDecoration(
-                prefixText: 'R\$ ',
-                isDense: true,
-              ),
-            ),
-          ),
+          SizedBox(width: 130, child: _campo(_ctrls[tier]!)),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  rule['name']?.toString() ?? '',
+                  nome,
                   style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w700,
@@ -144,7 +165,7 @@ class _BidRulesEditorState extends ConsumerState<BidRulesEditor> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'casa com: ${terms.take(6).join(', ')}${terms.length > 6 ? '...' : ''}',
+                  descricao,
                   style: const TextStyle(
                     fontSize: 11,
                     color: AppColors.textMuted,

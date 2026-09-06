@@ -1,50 +1,84 @@
-"""Lead scoring.
+"""Lead scoring por BANDAS.
 
 O v1 tinha uma busca binária de substring: se qualquer uma das 18 keywords
-aparecesse no título ou na descrição, o projeto era "destaque". Sem nuance, sem
-explicação, e ignorando os sinais mais fortes que a plataforma oferece.
+aparecesse no título ou na descrição, o projeto era "destaque". O v2 trocou isso
+por uma soma ponderada de cinco componentes explicáveis — melhor, mas com um
+defeito estrutural que só aparece olhando os pesos somados:
 
-Aqui o score é 0–100, decomposto em cinco componentes explicáveis. O breakdown
-é gravado e mostrado no card — você vê POR QUE um lead pontuou 87, e pode
-discordar.
+    afinidade 35  |  orçamento 20 + concorrência 20 + frescor 15 + cliente 10 = 65
 
-Duas ideias que sustentam o desenho:
+O TIPO DE TRABALHO valia menos que as CIRCUNSTÂNCIAS. Na prática isso queria
+dizer que um casamento recém-publicado, sem concorrência e com cliente 5★
+ganhava uns 45 pontos de graça e passava na frente de um explicativo de SaaS
+publicado há 8 horas com 12 propostas. A penalidade de commodity existia, mas
+mexia só nos 35 da afinidade — os outros 65 seguiam intactos.
+
+Aqui a lógica se inverte. A CLASSE do trabalho (ver `taxonomy.classify_work`)
+escolhe uma BANDA — um piso e um teto de score. Tudo o mais só decide a posição
+dentro dela:
+
+    final = piso + (teto − piso) × qualidade
+
+Consequência, que é o ponto: as circunstâncias ordenam, mas nunca invertem a
+hierarquia. Um explicativo animado para uma empresa lançando um SaaS não sai do
+topo por estar velho, concorrido e mal pago. Um casamento não sobe por estar
+fresquinho.
+
+Duas ideias que sobrevivem do desenho anterior e continuam valendo:
 
 1. **O score prioriza, não barra.** Conexão é barata para o Lucas, então o custo
    de se candidatar é baixo. O score responde "o que faço primeiro", não "posso
-   me candidatar".
+   me candidatar". Nada some da lista por causa do score.
 
-2. **A seletividade se adapta à meta de receita.** A capacidade dele é elástica
-   e depende do tipo de trabalho: explicativo animado de valor alto permite ser
-   seletivo; edição simples obriga a volume. Então o peso do orçamento e da
-   afinidade sobe quando ele está adiantado na meta, e cai quando está atrasado
-   — abrindo a rede exatamente quando ele precisa de volume.
+2. **O breakdown é gravado e mostrado no card.** Você vê POR QUE um lead pontuou
+   87 — a classe, a banda, os termos que a decidiram — e pode discordar.
 """
 
 from __future__ import annotations
 
-import re
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
 from typing import Any
 
-
-
+from freela.services.taxonomy import (
+    Audience,
+    ServiceTier,
+    TaxonomyConfig,
+    WorkClass,
+    classify_work,
+)
 
 
 @dataclass(slots=True)
-class ScoreWeights:
-    affinity: int = 35
-    budget: int = 20
-    competition: int = 20
-    freshness: int = 15
-    client: int = 10
+class ModifierWeights:
+    """Peso RELATIVO dos fatores circunstanciais, dentro da banda.
+
+    O orçamento é de propósito o menor de todos. A faixa anunciada na Workana é
+    majoritariamente ficção — os clientes publicam o valor que a plataforma
+    sugere e não se prendem a ele. Ele ainda entra, porque um piso de R$ 3.000
+    diz *alguma* coisa; só não pode reordenar a lista.
+    """
+
+    freshness: int = 35
+    competition: int = 30
+    client: int = 20
+    budget: int = 15
 
     @property
     def total(self) -> int:
-        return self.affinity + self.budget + self.competition + self.freshness + self.client
+        return self.freshness + self.competition + self.client + self.budget
+
+
+#: Quanto da posição na banda vem da CONFIANÇA na classificação (o resto vem das
+#: circunstâncias). Um explicativo com "saas" e "explicativo" no título e sinal
+#: de lançamento merece ficar acima de um explicativo detectado por um termo
+#: solto perdido na descrição — mesmo que o segundo esteja mais fresco.
+CONFIDENCE_SHARE = 0.4
+
+#: Banda de quem não casou em nenhuma banda configurada. Espelha
+#: `indefinido:indefinido`: um lead que o app não soube classificar não deve ser
+#: nem promovido nem enterrado.
+FALLBACK_BAND: tuple[float, float] = (26.0, 40.0)
 
 
 @dataclass(slots=True)
@@ -65,15 +99,11 @@ class ScoreInput:
 
 @dataclass(slots=True)
 class ScoreConfig:
-    weights: ScoreWeights = field(default_factory=ScoreWeights)
+    modifiers: ModifierWeights = field(default_factory=ModifierWeights)
+    taxonomy: TaxonomyConfig = field(default_factory=TaxonomyConfig)
 
-    #: Termos de NEGÓCIO e FORMATO que definem o trabalho premium (SaaS, B2B,
-    #: explicativo). Valem no título E na descrição.
-    strong_terms: list[str] = field(default_factory=list)
-    #: Termos que aparecem em quase todo projeto de vídeo (animação, motion).
-    #: Reforço fraco — não discriminam.
-    weak_terms: list[str] = field(default_factory=list)
-    commodity_terms: list[str] = field(default_factory=list)
+    #: "tier:publico" -> [piso, teto]. Vem de `settings["score_bands"]`.
+    bands: dict[str, list[float]] = field(default_factory=dict)
 
     freshness_halflife_hours: float = 6.0
     competition_saturation: int = 20
@@ -85,94 +115,52 @@ class ScoreConfig:
     #: Abaixo disso o trabalho não compensa.
     min_acceptable_price: float = 250.0
 
+    def band_for(self, wc: WorkClass) -> tuple[float, float]:
+        """A banda desta classe, com degraus de fallback.
+
+        Tenta `tier:publico`, depois `tier:indefinido` (o público é o eixo mais
+        fácil de errar), depois a banda neutra. Nunca estoura por uma chave
+        ausente: uma banda que o usuário apagou dos Ajustes não pode derrubar a
+        busca inteira.
+        """
+        for chave in (wc.band_key, f"{wc.tier.value}:{Audience.UNKNOWN.value}"):
+            faixa = self.bands.get(chave)
+            if faixa and len(faixa) == 2:
+                piso, teto = float(faixa[0]), float(faixa[1])
+                return (piso, teto) if teto >= piso else (teto, piso)
+        return FALLBACK_BAND
 
 
-def _normalize(text: str) -> str:
-    """Minúsculas e sem acento — 'Animação' casa com 'animacao'."""
-    text = text.lower()
-    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+def score_budget(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, Any]]:
+    """Fração 0–1 pelo PISO real, não pelo teto anunciado.
 
-
-@lru_cache(maxsize=512)
-def _term_pattern(term: str) -> re.Pattern[str]:
-    """Casa o termo como PALAVRA, não como pedaço de palavra.
-
-    Substring puro produzia falsos positivos silenciosos: "demo" casava dentro
-    de "demonstração de gameplay", e "2d" casaria dentro de qualquer código.
-    Termos de várias palavras ("motion graphics") continuam funcionando.
+    A curva satura: um piso de R$ 2.000 é ótimo, mas um de R$ 4.000 não vale o
+    dobro — porque, na prática, o valor anunciado não se sustenta e a negociação
+    real acontece depois. Premiar números altos seria premiar inflação.
     """
-    return re.compile(rf"(?<!\w){re.escape(_normalize(term))}(?!\w)")
+    piso, motivo = expected_floor(inp, cfg)
 
+    if piso is None:
+        return 0.5, {"motivo": motivo}
 
-def _term_hits(haystack: str, terms: list[str]) -> list[str]:
-    return [t for t in terms if _term_pattern(t).search(haystack)]
+    minimo = max(cfg.min_acceptable_price, 1.0)
+    razao = piso / minimo
 
+    # Curva saturante: razão 1 -> 0.45 | 2 -> 0.63 | 4 -> 0.77 | 8 -> 0.87.
+    # Nunca chega a 1.0 — não existe orçamento anunciado bom o bastante para
+    # valer nota cheia, dado que o número é pouco confiável.
+    bruto = razao / (razao + 1.2)
 
-def keyword_hits(text: str, terms: list[str]) -> list[str]:
-    """Quais dos `terms` aparecem em `text`, como PALAVRA inteira.
+    # Abaixo do mínimo aceitável, cai forte.
+    if piso < minimo:
+        bruto *= 0.5
 
-    Wrapper público sobre a mesma máquina do scoring (normaliza acento/caixa,
-    casa termos multi-palavra, respeita o limite de palavra). Existe para a
-    sugestão de portfólios reaproveitar exatamente o casamento já validado aqui,
-    em vez de reinventar um `contains` ingênuo que traria falsos positivos.
-    """
-    return _term_hits(_normalize(text), terms)
-
-
-def score_affinity(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, Any]]:
-    """O trabalho é do tipo que ele QUER fazer?
-
-    O eixo não é ONDE o termo aparece — é QUÃO FORTE ele é.
-
-    - **Fortes** (SaaS, B2B, explicativo, plataforma, CRM): termos de negócio e
-      de formato. Definem o trabalho premium e valem tanto no título quanto na
-      descrição — um briefing que diz "somos uma startup B2B de logística" é
-      ouro mesmo que o título seja genérico.
-    - **Fracos** (animação, motion, 2D, After Effects): a Workana os atribui a
-      quase todo projeto de vídeo, inclusive edição de gameplay. Reforço leve,
-      nunca sinal principal. Foi exatamente esse erro que fez "editar gameplay"
-      pontuar como explicativo numa versão anterior.
-    - **Commodity no título** (reels, gameplay, cortes): diz o que o trabalho é,
-      e derruba a afinidade mesmo que a plataforma tenha etiquetado "animação".
-    """
-    titulo = _normalize(inp.title)
-    descricao = _normalize(inp.description)
-    skills = _normalize(" ".join(inp.skills))
-
-    fortes_no_titulo = _term_hits(titulo, cfg.strong_terms)
-    fortes_na_descricao = _term_hits(descricao, cfg.strong_terms)
-    fracos_no_titulo = _term_hits(titulo, cfg.weak_terms)
-    fracos_na_descricao = _term_hits(descricao, cfg.weak_terms)
-    fracos_nas_skills = _term_hits(skills, cfg.weak_terms)
-
-    commodity_no_titulo = _term_hits(titulo, cfg.commodity_terms)
-    commodity_na_descricao = _term_hits(descricao, cfg.commodity_terms)
-
-    # Termos fortes dominam. A descrição vale quase tanto quanto o título:
-    # "SaaS" no briefing é sinal independente de onde apareça.
-    pontos = (
-        4.0 * min(len(fortes_no_titulo), 3)
-        + 3.0 * min(len(fortes_na_descricao), 3)
-        + 1.0 * min(len(fracos_no_titulo), 2)
-        + 0.5 * min(len(fracos_na_descricao), 2)
-        + 0.5 * min(len(fracos_nas_skills), 2)
-    )
-    bruto = min(1.0, pontos / 15.0)
-
-    if commodity_no_titulo and not fortes_no_titulo and not fortes_na_descricao:
-        bruto *= 0.35
-    elif commodity_no_titulo:
-        # Mistura ("animação para reels de uma SaaS"): penalidade leve.
-        bruto *= 0.75
-    elif commodity_na_descricao and not fortes_no_titulo and not fortes_na_descricao:
-        bruto *= 0.7
-
-    valor = round(bruto * cfg.weights.affinity, 1)
-    return valor, {
-        "fortes_no_titulo": fortes_no_titulo,
-        "fortes_na_descricao": fortes_na_descricao,
-        "fracos": sorted(set(fracos_no_titulo + fracos_na_descricao + fracos_nas_skills)),
-        "commodity_no_titulo": commodity_no_titulo,
+    return bruto, {
+        "piso_estimado": round(piso, 0),
+        "faixa_anunciada": f"{inp.budget_min}-{inp.budget_max}",
+        "minimo_aceitavel": minimo,
+        "origem": motivo,
+        "nota": "o teto anunciado é ignorado — é inflado",
     }
 
 
@@ -201,48 +189,13 @@ def expected_floor(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float | None, str
     return None, "orçamento não informado"
 
 
-def score_budget(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, Any]]:
-    """Pontua o PISO real, não o teto anunciado.
-
-    A curva satura: um piso de R$ 2.000 é ótimo, mas um de R$ 4.000 não vale o
-    dobro — porque, na prática, o valor anunciado não se sustenta e a negociação
-    real acontece depois. Premiar números altos seria premiar inflação.
-    """
-    piso, motivo = expected_floor(inp, cfg)
-
-    if piso is None:
-        return round(cfg.weights.budget * 0.5, 1), {"motivo": motivo}
-
-    minimo = max(cfg.min_acceptable_price, 1.0)
-    razao = piso / minimo
-
-    # Curva saturante: razão 1 -> 0.45 | 2 -> 0.63 | 4 -> 0.77 | 8 -> 0.87.
-    # Nunca chega a 1.0 — não existe orçamento anunciado bom o bastante para
-    # valer nota cheia, dado que o número é pouco confiável.
-    bruto = razao / (razao + 1.2)
-
-    # Abaixo do mínimo aceitável, cai forte.
-    if piso < minimo:
-        bruto *= 0.5
-
-    valor = round(bruto * cfg.weights.budget, 1)
-    return valor, {
-        "piso_estimado": round(piso, 0),
-        "faixa_anunciada": f"{inp.budget_min}-{inp.budget_max}",
-        "minimo_aceitavel": minimo,
-        "origem": motivo,
-        "nota": "o teto anunciado é ignorado — é inflado",
-    }
-
-
 def score_competition(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, Any]]:
     """Poucas propostas concorrentes = muito mais valioso."""
     if inp.bids_count is None:
-        return round(cfg.weights.competition * 0.5, 1), {"motivo": "nº de propostas desconhecido"}
+        return 0.5, {"motivo": "nº de propostas desconhecido"}
 
     bruto = max(0.0, 1.0 - (inp.bids_count / cfg.competition_saturation))
-    valor = round(bruto * cfg.weights.competition, 1)
-    return valor, {"propostas": inp.bids_count, "saturacao": cfg.competition_saturation}
+    return bruto, {"propostas": inp.bids_count, "saturacao": cfg.competition_saturation}
 
 
 def score_freshness(
@@ -250,13 +203,12 @@ def score_freshness(
 ) -> tuple[float, dict[str, Any]]:
     """Chegar cedo é a alavanca nº1. Decaimento exponencial por meia-vida."""
     if inp.posted_at is None:
-        return round(cfg.weights.freshness * 0.5, 1), {"motivo": "data desconhecida"}
+        return 0.5, {"motivo": "data desconhecida"}
 
     now = now or datetime.now()
     horas = max(0.0, (now - inp.posted_at).total_seconds() / 3600.0)
     bruto = 0.5 ** (horas / cfg.freshness_halflife_hours)
-    valor = round(bruto * cfg.weights.freshness, 1)
-    return valor, {"horas_desde_publicacao": round(horas, 1)}
+    return bruto, {"horas_desde_publicacao": round(horas, 1)}
 
 
 def score_client(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, Any]]:
@@ -290,35 +242,92 @@ def score_client(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, An
             componentes.append(0.5)
 
     if not componentes:
-        return round(cfg.weights.client * 0.5, 1), {"motivo": "sem dossiê do cliente"}
+        return 0.5, {"motivo": "sem dossiê do cliente"}
 
-    bruto = sum(componentes) / len(componentes)
-    return round(bruto * cfg.weights.client, 1), detalhes
+    return sum(componentes) / len(componentes), detalhes
+
+
+def classify(inp: ScoreInput, cfg: ScoreConfig) -> WorkClass:
+    """A classe deste lead. Mesma chamada que o pricing usa — uma verdade só."""
+    return classify_work(
+        title=inp.title,
+        description=inp.description,
+        skills=inp.skills,
+        cfg=cfg.taxonomy,
+        client_projects_posted=inp.client_projects_posted,
+    )
 
 
 def score_lead(
-    inp: ScoreInput, cfg: ScoreConfig | None = None, now: datetime | None = None
+    inp: ScoreInput,
+    cfg: ScoreConfig | None = None,
+    now: datetime | None = None,
+    work_class: WorkClass | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Score 0–100 com breakdown explicável."""
+    """Score 0–100 com breakdown explicável.
+
+    `work_class` pode ser passado por quem já classificou (a rota classifica uma
+    vez e usa a mesma resposta para o score e para o preço) — evita refazer o
+    casamento de termos duas vezes por lead.
+    """
     cfg = cfg or ScoreConfig()
+    wc = work_class or classify(inp, cfg)
+    piso, teto = cfg.band_for(wc)
 
-    afinidade, d_af = score_affinity(inp, cfg)
-    orcamento, d_or = score_budget(inp, cfg)
-    concorrencia, d_co = score_competition(inp, cfg)
-    frescor, d_fr = score_freshness(inp, cfg, now)
-    cliente, d_cl = score_client(inp, cfg)
+    f_orc, d_or = score_budget(inp, cfg)
+    f_con, d_co = score_competition(inp, cfg)
+    f_fre, d_fr = score_freshness(inp, cfg, now)
+    f_cli, d_cl = score_client(inp, cfg)
 
-    total = afinidade + orcamento + concorrencia + frescor + cliente
-    # Normaliza caso os pesos não somem 100 (a UI permite ajustá-los).
-    if cfg.weights.total != 100 and cfg.weights.total > 0:
-        total = total * 100 / cfg.weights.total
+    w = cfg.modifiers
+    if w.total > 0:
+        circunstancias = (
+            f_fre * w.freshness + f_con * w.competition + f_cli * w.client + f_orc * w.budget
+        ) / w.total
+    else:
+        circunstancias = 0.5
+
+    posicao = CONFIDENCE_SHARE * wc.confidence + (1 - CONFIDENCE_SHARE) * circunstancias
+    posicao = max(0.0, min(1.0, posicao))
+    total = piso + (teto - piso) * posicao
 
     breakdown = {
         "total": round(total, 1),
-        "afinidade": {"pontos": afinidade, "de": cfg.weights.affinity, **d_af},
-        "orcamento": {"pontos": orcamento, "de": cfg.weights.budget, **d_or},
-        "concorrencia": {"pontos": concorrencia, "de": cfg.weights.competition, **d_co},
-        "frescor": {"pontos": frescor, "de": cfg.weights.freshness, **d_fr},
-        "cliente": {"pontos": cliente, "de": cfg.weights.client, **d_cl},
+        "classe": {
+            "tipo": wc.tier.value,
+            "rotulo": wc.label,
+            "publico": wc.audience.value,
+            "banda": [piso, teto],
+            "posicao": round(posicao, 3),
+            "confianca": wc.confidence,
+            "termos_tipo": wc.tier_terms,
+            "termos_publico": wc.audience_terms,
+            "lancamento": wc.launch_signal,
+            "pelo_titulo": wc.from_title,
+            "promovido": wc.upgraded,
+        },
+        # Os quatro modificadores. `fracao` é 0–1; `peso` é o quanto ela conta
+        # na posição dentro da banda. Nenhum deles pode tirar o lead da banda.
+        "frescor": {"fracao": round(f_fre, 3), "peso": w.freshness, **d_fr},
+        "concorrencia": {"fracao": round(f_con, 3), "peso": w.competition, **d_co},
+        "cliente": {"fracao": round(f_cli, 3), "peso": w.client, **d_cl},
+        "orcamento": {"fracao": round(f_orc, 3), "peso": w.budget, **d_or},
     }
     return int(round(max(0.0, min(100.0, total)))), breakdown
+
+
+#: Reexportado por conveniência para quem só quer o enum sem importar taxonomy.
+__all__ = [
+    "Audience",
+    "ModifierWeights",
+    "ScoreConfig",
+    "ScoreInput",
+    "ServiceTier",
+    "classify",
+    "expected_floor",
+    "score_budget",
+    "score_client",
+    "score_competition",
+    "score_freshness",
+    "score_lead",
+]

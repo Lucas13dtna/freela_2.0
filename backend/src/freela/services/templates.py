@@ -11,7 +11,9 @@ from __future__ import annotations
 from sqlmodel import Session, select
 
 from freela.db.models import Lead, Template
-from freela.services.strategy import price_for
+from freela.services.pricing import SERVICE_PHRASES
+from freela.services.strategy import classify_lead
+from freela.services.taxonomy import WorkClass
 
 
 def active_template(session: Session) -> Template | None:
@@ -22,7 +24,7 @@ def active_template(session: Session) -> Template | None:
 #: que pode escrever no texto.
 PLACEHOLDERS: dict[str, str] = {
     "%client": "Primeiro nome do cliente (vazio se a plataforma não mostrar).",
-    "%service": "A frase do serviço, derivada da regra de preço que casar "
+    "%service": "A frase do serviço, derivada do tipo de trabalho detectado "
     "(ex.: 'vídeos explicativos e animados').",
 }
 
@@ -51,27 +53,20 @@ def ensure_template(session: Session) -> Template:
     return novo
 
 
-#: Frase de serviço por regra de preço. A mensagem diz "eu sou produtor de
-#: %service", então %service precisa ser uma FRASE (substantivo no plural), não
-#: um adjetivo solto. O v1 preenchia isso à mão; aqui é derivado da mesma
-#: classificação que decide o preço, mas com o texto já redondo.
-_SERVICE_PHRASES = {
-    "Explicativo / SaaS / B2B": "vídeos explicativos e animados",
-    "Institucional / VSL": "vídeos institucionais",
-    "Animação 2D / 3D / Motion": "animações e motion graphics",
-    "Edição simples / Reels / Cortes": "edição de vídeos",
-    "Locução / Narração": "produções audiovisuais",
-}
-
-
-def guess_service(session: Session, lead: Lead) -> str:
+def guess_service(session: Session, lead: Lead, work_class: WorkClass | None = None) -> str:
     """A frase de serviço, para preencher o `%service`. É só o ponto de partida:
-    você vê e edita a mensagem antes de enfileirar."""
-    decisao = price_for(session, lead)
-    return _SERVICE_PHRASES.get(decisao.rule, "vídeos animados e explicativos")
+    você vê e edita a mensagem antes de enfileirar.
+
+    A frase vem do TIER da taxonomia, a mesma classificação que decide o score e
+    o preço. Antes vinha do NOME da regra de preço, o que amarrava o texto da
+    proposta a uma string que o usuário podia renomear nos Ajustes — renomear a
+    regra fazia o `%service` silenciosamente virar o fallback genérico.
+    """
+    wc = work_class or classify_lead(session, lead)
+    return SERVICE_PHRASES.get(wc.tier, "vídeos animados e explicativos")
 
 
-def render_message(session: Session, lead: Lead) -> str:
+def render_message(session: Session, lead: Lead, work_class: WorkClass | None = None) -> str:
     template = active_template(session)
     if template is None:
         return ""
@@ -79,6 +74,6 @@ def render_message(session: Session, lead: Lead) -> str:
     cliente = (lead.author or "").split()[0] if lead.author else ""
     return (
         template.body.replace("%client", cliente)
-        .replace("%service", guess_service(session, lead))
+        .replace("%service", guess_service(session, lead, work_class))
         .strip()
     )

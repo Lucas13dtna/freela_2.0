@@ -5,6 +5,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/lead.dart';
 import '../models/queue_item.dart';
+import '../models/sent.dart';
 import '../models/status.dart';
 import 'api.dart';
 import 'backend.dart';
@@ -43,6 +44,15 @@ final aiUsageProvider = FutureProvider(
 
 /// As propostas no ar (enviadas, sem desfecho) e o funil. Aparecem na Fila.
 final sentProvider = FutureProvider((ref) => ref.watch(apiProvider).sent());
+
+/// O histórico de propostas decididas, por desfecho (`won` / `lost`).
+///
+/// Família e não provider único porque a seção Histórico mostra uma aba de cada
+/// vez: buscar as duas listas para exibir uma seria carregar o dobro do passado
+/// a cada abertura da Fila.
+final decidedProvider = FutureProvider.family<List<DecidedProposal>, String>(
+  (ref, outcome) => ref.watch(apiProvider).decided(outcome),
+);
 
 /// Eventos aguardando entrega na MoveSet Metrics. Fica visível na UI porque
 /// um outbox que falha em silêncio é o mesmo que não ter integração.
@@ -123,6 +133,11 @@ final eventsProvider = StreamProvider<Map<String, dynamic>>((ref) {
         ref.invalidate(queueProvider);
         ref.invalidate(statusProvider);
         ref.invalidate(leadsProvider);
+        // `sentProvider` faltava aqui: uma proposta que acabou de sair entra em
+        // "No ar" no banco, mas a seção só mostrava na próxima troca de aba.
+        // A fila e as propostas no ar são a MESMA lista em dois momentos, então
+        // o evento que mexe numa mexe na outra.
+        ref.invalidate(sentProvider);
     }
     return event;
   });
@@ -148,6 +163,27 @@ class MinScoreFilter extends Notifier<int> {
 final minScoreFilterProvider = NotifierProvider<MinScoreFilter, int>(
   MinScoreFilter.new,
 );
+
+/// Filtro por CLASSE de trabalho (`explicativo`, `animado`, ...). Vazio = tudo.
+///
+/// Complementa o score mínimo em vez de repetir: o slider corta por "quão bom",
+/// isto corta por "que tipo". Um dia em que ele só quer explicativo é um
+/// clique, não uma conta de qual número de score corresponde àquela banda.
+class WorkTierFilter extends Notifier<Set<String>> {
+  @override
+  Set<String> build() => const {};
+
+  void toggle(String tier) {
+    final novo = {...state};
+    novo.contains(tier) ? novo.remove(tier) : novo.add(tier);
+    state = novo;
+  }
+
+  void clear() => state = const {};
+}
+
+final workTierFilterProvider =
+    NotifierProvider<WorkTierFilter, Set<String>>(WorkTierFilter.new);
 
 class LeadsNotifier extends AsyncNotifier<List<Lead>> {
   @override

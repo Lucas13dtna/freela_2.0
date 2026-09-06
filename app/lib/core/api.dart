@@ -215,6 +215,19 @@ class Api {
     return SentData.fromJson((await _decode(r) as Map).cast<String, dynamic>());
   }
 
+  /// O histórico: propostas que já tiveram desfecho, da mais recente à mais
+  /// antiga. `outcome` é `won` ou `lost`.
+  ///
+  /// Rota própria, fora de [sent]: aquela lista é uma caixa de entrada que cabe
+  /// inteira na resposta, esta só cresce — e juntá-las faria a aba Fila carregar
+  /// o passado inteiro para mostrar o presente.
+  Future<List<DecidedProposal>> decided(String outcome, {int limit = 50}) async {
+    final r = await http.get(_u('/proposals/decided?outcome=$outcome&limit=$limit'));
+    return (await _decode(r) as List)
+        .map((e) => DecidedProposal.fromJson((e as Map).cast<String, dynamic>()))
+        .toList();
+  }
+
   Future<void> markReplied(int proposalId) async =>
       _decode(await http.post(_u('/proposals/$proposalId/replied')));
 
@@ -223,6 +236,10 @@ class Api {
 
   /// A proposta virou contrato. O valor é o RENEGOCIADO, que costuma diferir
   /// do proposto.
+  ///
+  /// É também o caminho da REVERSÃO: uma perdida (inclusive uma que a varredura
+  /// por tempo enterrou) vira ganha por aqui, sem rota especial. O contrário não
+  /// existe — o contrato já saiu para a Metrics.
   ///
   /// Devolve o estado do outbox: se a Metrics estiver fechada, o contrato fica
   /// esperando na fila e a UI avisa — nada se perde.
