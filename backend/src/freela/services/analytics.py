@@ -52,6 +52,43 @@ class Funnel:
 
 
 @dataclass(slots=True)
+class ConnectsEconomics:
+    """O que custa ganhar um contrato, em connects — e o que ele rende.
+
+    Só faz sentido onde a proposta CUSTA. A Workana grava `connects_spent = 1`
+    fixo porque lá a conexão é barata e sem teto; somá-la a isto daria um
+    número sem significado, e por isso a métrica é sempre por plataforma.
+
+    O denominador são os CONTRATOS GANHOS, e o numerador são os connects
+    gastos INTEIROS — inclusive nas propostas perdidas. É o que torna o número um custo
+    de aquisição de verdade: contar só a proposta vencedora diria "9 connects"
+    quando o custo real de chegar lá foi noventa.
+    """
+
+    platform: str = ""
+    sent: int = 0
+    won: int = 0
+    connects: int = 0
+    #: Receita RENEGOCIADA dos contratos ganhos (`won_amount`), não o valor
+    #: proposto — é o que de fato entrou.
+    revenue: float = 0.0
+    currency: str = "USD"
+
+    @property
+    def connects_per_win(self) -> float | None:
+        """`None` enquanto não houve nenhuma vitória.
+
+        Zero seria uma mentira agradável ("custa nada ganhar"), e é justamente
+        o estado inicial: connects gastos e nenhum contrato ainda.
+        """
+        return self.connects / self.won if self.won else None
+
+    @property
+    def revenue_per_win(self) -> float | None:
+        return self.revenue / self.won if self.won else None
+
+
+@dataclass(slots=True)
 class AnalyticsData:
     funnel: Funnel = field(default_factory=Funnel)
 
@@ -75,6 +112,39 @@ def funnel(session: Session) -> Funnel:
         else:
             f.pending += 1
     return f
+
+
+def connects_economics(session: Session, platform: str) -> ConnectsEconomics:
+    """A economia das propostas desta plataforma, do envio ao contrato.
+
+    Tudo já está no banco do Freelas: `connects_spent` por proposta, o desfecho
+    e o `won_amount`. Não precisa da MoveSet Metrics — e não poderia usá-la: o
+    outbox só produz evento em `mark_won`, então lá só existem as propostas que
+    VIRARAM contrato. Sem o denominador, não há taxa.
+    """
+    from freela.db.models import Lead, Platform
+
+    plat = session.exec(select(Platform).where(Platform.name == platform)).first()
+    if plat is None:
+        return ConnectsEconomics(platform=platform)
+
+    enviadas = session.exec(
+        select(Proposal)
+        .join(Lead, Lead.id == Proposal.lead_id)  # type: ignore[arg-type]
+        .where(Proposal.status == ProposalStatus.SENT, Lead.platform_id == plat.id)
+    ).all()
+
+    dados = ConnectsEconomics(
+        platform=platform,
+        currency=plat.currency or "USD",
+        sent=len(enviadas),
+    )
+    for p in enviadas:
+        dados.connects += p.connects_spent or 0
+        if p.outcome == "won":
+            dados.won += 1
+            dados.revenue += p.won_amount or p.bid_amount or 0.0
+    return dados
 
 
 def analytics(session: Session) -> AnalyticsData:

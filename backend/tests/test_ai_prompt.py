@@ -182,3 +182,56 @@ class TestFormatacaoDeReais:
 
         assert "R$ 2.000" in prompt
         assert "R$ 2,000" not in prompt
+
+
+class TestIdiomaNoPrompt:
+    """A instrução que decide se a proposta serve para alguma coisa.
+
+    Sem ela, o modelo escreve na língua do prompt — português — e o cliente
+    americano recebe algo que não lê. É a linha mais barata do prompt inteiro.
+    """
+
+    @pytest.fixture
+    def mundo(self):
+        from freela.db.models import Platform, Setting  # noqa: F401
+        from freela.db.session import set_platform_setting, set_setting
+
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+        SQLModel.metadata.create_all(engine)
+        with Session(engine) as s:
+            s.add(Platform(id=1, name="workana", currency="BRL"))
+            s.add(Platform(id=2, name="upwork", currency="USD"))
+            set_setting(s, "proposal_language", "pt")
+            set_setting(s, "ai_draft_guidance", "guia em portugues")
+            set_platform_setting(s, "upwork", "proposal_language", "en")
+            set_platform_setting(s, "upwork", "ai_draft_guidance", "english guidance")
+            s.commit()
+            yield s
+
+    def test_a_upwork_manda_escrever_em_ingles(self, mundo):
+        lead = _lead(platform_id=2)
+        mundo.add(lead)
+        mundo.commit()
+        prompt = _draft_prompt(mundo, lead, 800.0, None)
+        assert "IDIOMA" in prompt
+        assert "inglês" in prompt
+
+    def test_a_workana_nao_ganha_instrucao_de_idioma(self, mundo):
+        """Não-regressão: o prompt dela sai byte a byte como antes."""
+        lead = _lead(platform_id=1)
+        mundo.add(lead)
+        mundo.commit()
+        assert "IDIOMA" not in _draft_prompt(mundo, lead, 800.0, None)
+
+    def test_o_guia_de_escrita_e_o_da_plataforma(self, mundo):
+        """`ai_draft_guidance` já era sobrescrevível por plataforma e era lido
+        com `get_setting` — o override existia no banco, aparecia nos Ajustes e
+        nunca chegava ao prompt."""
+        upwork = _lead(platform_id=2)
+        workana = _lead(platform_id=1)
+        mundo.add(upwork)
+        mundo.add(workana)
+        mundo.commit()
+
+        assert "english guidance" in _draft_prompt(mundo, upwork, 800.0, None)
+        assert "guia em portugues" in _draft_prompt(mundo, workana, 800.0, None)

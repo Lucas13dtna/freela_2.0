@@ -7,6 +7,8 @@ import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/ai.dart';
 import '../../models/lead.dart';
+import '../../models/queue_item.dart';
+import '../../core/money.dart';
 
 /// Enfileirar uma proposta.
 ///
@@ -16,7 +18,17 @@ import '../../models/lead.dart';
 /// configurado, enquanto você trabalha.
 class EnqueueDialog extends ConsumerStatefulWidget {
   final Lead lead;
-  const EnqueueDialog({super.key, required this.lead});
+
+  /// Quando vem preenchido, o diálogo EDITA esta proposta em vez de criar uma.
+  ///
+  /// É o caminho do botão "Editar" no cartão da Fila: em vez de crescer aquele
+  /// cartão com um segundo editor, reabre-se ESTE, que é onde todos os campos
+  /// moram. Dois editores divergiriam na primeira vez que alguém mexesse em um
+  /// deles — e os campos que só existem aqui (portfólios, anexos, e os da
+  /// plataforma) ficariam inalcançáveis pelo cartão.
+  final QueueItem? editando;
+
+  const EnqueueDialog({super.key, required this.lead, this.editando});
 
   @override
   ConsumerState<EnqueueDialog> createState() => _EnqueueDialogState();
@@ -27,6 +39,23 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
   late final TextEditingController _message;
   final Set<String> _portfolios = {}; // refs escolhidos (por link)
   final Set<String> _attachments = {}; // nomes de arquivo escolhidos
+
+  // --- Campos do formulário da UPWORK ---
+  //
+  // "By project" e não "By milestone": o formulário da Upwork abre em marcos,
+  // com um Milestone 1 já montado, e o default do app não pode ser o default
+  // do site — seria entregar ao cliente uma estrutura que ninguém revisou.
+  String _paymentMode = 'project';
+  String? _duration;
+  final _boost = TextEditingController(text: '0');
+  // "Schedule a rate increase" — so nas vagas POR HORA. Nulos = nao encostar,
+  // e e o default: a propria Upwork avisa que o termo nao pode ser mudado
+  // depois de aceitar a oferta, entao e da mesma classe do valor.
+  //
+  // DROPDOWN, nao texto livre: no site sao dois `<select>`, e digitar diferente
+  // deixaria o campo em branco no formulario. Mesmo caso da duracao — que ja
+  // tinha sido corrigido, e estes dois nasceram errados por eu nao ter
+  // generalizado na hora.
   bool _sending = false;
   String? _error;
 
@@ -46,11 +75,26 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
     super.initState();
     // Pré-preenchido pela tabela por tipo de serviço — mas é só sugestão.
     // O valor final é sempre seu.
-    final s = widget.lead.suggestedBid;
+    //
+    // Editando: o que JÁ está gravado na proposta. Novo: a sugestão da tabela.
+    // A ordem importa — abrir uma proposta enfileirada e ver a sugestão da
+    // tabela em vez do preço que você decidiu seria desfazer a sua escolha.
+    final edit = widget.editando;
+    final s = edit?.bidAmount ?? widget.lead.suggestedBid;
     _price = TextEditingController(text: s > 0 ? s.toStringAsFixed(0) : '');
     // A mensagem já vem montada, mas TOTALMENTE editável. Você vê e ajusta as
     // palavras exatas antes de qualquer envio a um cliente real.
-    _message = TextEditingController(text: widget.lead.defaultMessage);
+    _message = TextEditingController(
+      text: edit?.message.isNotEmpty == true
+          ? edit!.message
+          : widget.lead.defaultMessage,
+    );
+
+    if (edit != null) {
+      _paymentMode = edit.paymentMode;
+      _duration = edit.projectDuration.isEmpty ? null : edit.projectDuration;
+      _boost.text = '${edit.boostConnects}';
+    }
 
     _description = widget.lead.description;
     _loadFullDescription();
@@ -89,6 +133,7 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
   void dispose() {
     _price.dispose();
     _message.dispose();
+    _boost.dispose();
     super.dispose();
   }
 
@@ -143,8 +188,14 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
     }
   }
 
+  bool get _editando => widget.editando != null;
+
   Future<void> _enqueue() async {
     final valor = double.tryParse(_price.text.replaceAll(',', '.'));
+    // Exigido nos dois casos. A isenção que havia aqui era para o "aguardando
+    // seu valor", que saiu com o preparo automático: uma proposta na fila é uma
+    // proposta que VAI SAIR, e salvar uma edição sem valor a deixaria sair por
+    // zero.
     if (valor == null || valor <= 0) {
       setState(() => _error = 'Informe um valor válido.');
       return;
@@ -159,15 +210,38 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
       _error = null;
     });
 
-    final erro = await ref
-        .read(queueProvider.notifier)
-        .enqueue(
-          leadId: widget.lead.id,
-          bidAmount: valor,
-          message: _message.text,
-          portfolioRefs: _portfolios.toList(),
-          attachmentNames: _attachments.toList(),
-        );
+    String? erro;
+    if (_editando) {
+      try {
+        await ref
+            .read(queueProvider.notifier)
+            .updateDraft(
+              widget.editando!.id,
+              bidAmount: valor,
+              message: _message.text,
+              portfolioRefs: _portfolios.toList(),
+              attachmentNames: _attachments.toList(),
+              paymentMode: _paymentMode,
+              projectDuration: _duration ?? '',
+              boostConnects: int.tryParse(_boost.text.trim()) ?? 0,
+            );
+      } on ApiException catch (e) {
+        erro = e.message;
+      }
+    } else {
+      erro = await ref
+          .read(queueProvider.notifier)
+          .enqueue(
+            leadId: widget.lead.id,
+            bidAmount: valor,
+            message: _message.text,
+            portfolioRefs: _portfolios.toList(),
+            attachmentNames: _attachments.toList(),
+            paymentMode: _paymentMode,
+            projectDuration: _duration ?? '',
+            boostConnects: int.tryParse(_boost.text.trim()) ?? 0,
+          );
+    }
 
     if (!mounted) return;
 
@@ -182,9 +256,60 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
     Navigator.of(context).pop();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Enfileirado por R\$ ${valor.toStringAsFixed(0)}.'),
+        content: Text(
+          _editando
+              ? 'Proposta atualizada. Ela continua na fila.'
+              : 'Enfileirado por ${formatMoney(valor, widget.lead.currency)}.',
+        ),
       ),
     );
+  }
+
+  /// Esta plataforma entrega ANEXOS (arquivos) junto com a proposta?
+  ///
+  /// So a Workana. Na Upwork o formulario sobe arquivo do disco, e nao ha
+  /// biblioteca de anexos para escolher. Lista de quem TEM, e nao um
+  /// `!= upwork`: o padrao deve ser a ausencia, para uma plataforma nova nao
+  /// herdar a mecanica da Workana so por ninguem ter se lembrado de exclui-la.
+  bool get _temAnexos => const {'workana'}.contains(widget.lead.platform);
+
+  /// Esta plataforma escolhe PORTFOLIOS por proposta?
+  ///
+  /// As duas, por mecanismos diferentes: na Workana sao cartoes no proprio
+  /// formulario, identificados por indice; na Upwork sao os "Profile
+  /// highlights", identificados pelo TITULO e limitados a quatro.
+  bool get _temPortfolios =>
+      const {'workana', 'upwork'}.contains(widget.lead.platform);
+
+  /// O teto da plataforma. A Upwork diz "select up to four highlights"; a
+  /// Workana nao limita.
+  int? get _tetoDePortfolios => widget.lead.platform == 'upwork' ? 4 : null;
+
+  /// Esta plataforma tem os campos extras de formulário da Upwork?
+  ///
+  /// Mesma disciplina dos entregáveis: lista de quem TEM. Um campo mostrado na
+  /// plataforma errada é uma caixa que você preenche e que o adapter ignora.
+  bool get _temCamposUpwork => widget.lead.platform == 'upwork';
+
+  /// As durações que o app VIU no site, gravadas pela última conferência.
+  ///
+  /// Começam nos quatro rótulos padrão da Upwork e são sobrescritas pelo que o
+  /// app ler de lá — no "Conferir no site" ou no primeiro envio. É a diferença
+  /// entre um campo que se corrige sozinho e uma lista minha que envelhece em
+  /// silêncio.
+  List<String> get _duracoes => _opcoesAprendidas('upwork_duration_options');
+
+  /// As opções que o app VIU no site, gravadas pela última conferência.
+  ///
+  /// Os três dropdowns da Upwork são componentes Vue: as opções não existem no
+  /// DOM até alguém abrir. Em vez de uma lista escrita aqui — que envelhece em
+  /// silêncio —, o app abre o dropdown no site e grava o que leu. Toda passagem
+  /// pelo formulário aprende: a conferência E o envio. Enquanto só a
+  /// conferência aprendia, quem escoasse a fila direto ficava com os campos
+  /// vazios para sempre.
+  List<String> _opcoesAprendidas(String chave) {
+    final s = ref.watch(settingsProvider).value;
+    return ((s?[chave] as List?) ?? const []).map((e) => '$e').toList();
   }
 
   @override
@@ -248,7 +373,7 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                 ],
                 onSubmitted: (_) => _enqueue(),
                 decoration: InputDecoration(
-                  prefixText: 'R\$ ',
+                  prefixText: moneyPrefix(widget.lead.currency),
                   prefixStyle: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
@@ -329,37 +454,185 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                 ),
               ),
 
-              const SizedBox(height: 20),
-              const Text(
-                'Portfólios por link',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
-              ),
-              const SizedBox(height: 8),
-              _PortfolioPicker(
-                selected: _portfolios,
-                onToggle: (ref, on) => setState(() {
-                  if (on) {
-                    _portfolios.add(ref);
-                  } else {
-                    _portfolios.remove(ref);
-                  }
-                }),
-              ),
+              // Portfólios e anexos são conceitos da WORKANA, não do app.
+              //
+              // O `external_ref` de um portfólio é o índice que a Workana usa
+              // no DOM DELA; os anexos são a biblioteca de arquivos DELA. Nada
+              // disso existe na Upwork: lá o formulário sobe arquivo do disco,
+              // e o portfólio vive no perfil, sem seleção por proposta.
+              //
+              // Esconder não é cosmético: são caixas que você marca achando que
+              // serão entregues, e que o adapter da outra plataforma ignora.
+              if (_temCamposUpwork) ...[
+                const SizedBox(height: 20),
+                const Text(
+                  'Formulário da Upwork',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 2),
+                const Text(
+                  'Campos que só existem lá. O app preenche; você confere.',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _paymentMode,
+                        isDense: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Como receber',
+                          helperText: 'O site abre em marcos; o app usa projeto.',
+                          helperMaxLines: 2,
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'project',
+                            child: Text('Por projeto', style: TextStyle(fontSize: 13)),
+                          ),
+                          DropdownMenuItem(
+                            value: 'milestone',
+                            child: Text('Por marcos', style: TextStyle(fontSize: 13)),
+                          ),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _paymentMode = v ?? 'project'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        // As opções vêm do PRÓPRIO site: o app abre o dropdown
+                        // da Upwork, lê os rótulos e os grava — na conferência
+                        // e no envio.
+                        // Era um campo de texto livre, e digitar diferente do
+                        // site deixava o campo em branco no formulário.
+                        initialValue: _duracoes.contains(_duration)
+                            ? _duration
+                            : null,
+                        isDense: true,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Duração',
+                          helperText: 'Em branco = o app não mexe no campo.',
+                          helperMaxLines: 2,
+                        ),
+                        items: [
+                          const DropdownMenuItem(
+                            value: null,
+                            child: Text(
+                              '— não preencher',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                          ),
+                          for (final d in _duracoes)
+                            DropdownMenuItem(
+                              value: d,
+                              child: Text(d, style: const TextStyle(fontSize: 13)),
+                            ),
+                        ],
+                        onChanged: (v) => setState(() => _duration = v),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _boost,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Boost',
+                          helperText: '0 = sem lance.',
+                          helperMaxLines: 2,
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                // O "Schedule a rate increase" NÃO tem campo aqui de
+                // propósito: o app sempre recusa o aumento, escolhendo "Never"
+                // no formulário.
+                //
+                // Decidido em 09/09/2026, depois de envios reais travarem. Não
+                // encostar no campo não era o mesmo que recusar — a Upwork
+                // valida a frequência —, e recusar é a escolha certa por si só:
+                // ela avisa que o termo não pode ser mudado depois que você
+                // aceita a oferta. Um compromisso irreversível é da mesma
+                // classe do valor, e valor não sai daqui sem você digitar.
+                //
+                // Os dois dropdowns que existiam aqui saíram junto: com o
+                // adapter sempre escolhendo "Never", eles seriam dois campos
+                // preenchidos em vão.
+              ],
 
-              const SizedBox(height: 20),
-              // Anexos: arquivos que você subiu na Workana, entregues JUNTO com os
-              // portfólios por link — o cliente vê seu trabalho das duas formas.
-              // Selecionados por NOME (a gambiarra de índice do v1 morreu).
-              _AttachmentPicker(
-                selected: _attachments,
-                onToggle: (name, on) => setState(() {
-                  if (on) {
-                    _attachments.add(name);
-                  } else {
-                    _attachments.remove(name);
-                  }
-                }),
-              ),
+              if (_temPortfolios) ...[
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    Text(
+                      widget.lead.platform == 'upwork'
+                          ? 'Portfólios (Profile highlights)'
+                          : 'Portfólios por link',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    if (_tetoDePortfolios != null) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        '${_portfolios.length}/$_tetoDePortfolios',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: _portfolios.length > _tetoDePortfolios!
+                              ? AppColors.danger
+                              : AppColors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (_tetoDePortfolios != null)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 2),
+                    child: Text(
+                      'A Upwork aceita no máximo quatro por proposta.',
+                      style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                _PortfolioPicker(
+                  platform: widget.lead.platform,
+                  selected: _portfolios,
+                  onToggle: (ref, on) => setState(() {
+                    if (on) {
+                      _portfolios.add(ref);
+                    } else {
+                      _portfolios.remove(ref);
+                    }
+                  }),
+                ),
+              ],
+
+              if (_temAnexos) ...[
+                const SizedBox(height: 20),
+                // Anexos: arquivos que você subiu na Workana, entregues JUNTO com os
+                // portfólios por link — o cliente vê seu trabalho das duas formas.
+                // Selecionados por NOME (a gambiarra de índice do v1 morreu).
+                _AttachmentPicker(
+                  selected: _attachments,
+                  onToggle: (name, on) => setState(() {
+                    if (on) {
+                      _attachments.add(name);
+                    } else {
+                      _attachments.remove(name);
+                    }
+                  }),
+                ),
+              ],
 
               const SizedBox(height: 16),
               const Text(
@@ -387,8 +660,8 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                     color: Colors.white,
                   ),
                 )
-              : const Icon(Icons.playlist_add, size: 18),
-          label: const Text('Enfileirar'),
+              : Icon(_editando ? Icons.check : Icons.playlist_add, size: 18),
+          label: Text(_editando ? 'Salvar' : 'Enfileirar'),
         ),
       ],
     );
@@ -535,9 +808,20 @@ class _Fact extends StatelessWidget {
 /// cada peça. O que vai para o formulário é o índice (`external_ref`) que a
 /// Workana usa no DOM.
 class _PortfolioPicker extends ConsumerWidget {
+  /// A plataforma DESTE lead. Filtra a lista.
+  ///
+  /// Sem o filtro, as duas listas apareceriam misturadas e escolher uma peça
+  /// da Workana numa proposta da Upwork mandaria uma referência que não existe
+  /// lá — o adapter procuraria por um título inexistente e a proposta sairia
+  /// sem portfólio nenhum, sem erro visível.
+  final String platform;
   final Set<String> selected;
   final void Function(String ref, bool on) onToggle;
-  const _PortfolioPicker({required this.selected, required this.onToggle});
+  const _PortfolioPicker({
+    required this.platform,
+    required this.selected,
+    required this.onToggle,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -557,11 +841,12 @@ class _PortfolioPicker extends ConsumerWidget {
         'Não foi possível carregar os portfólios: $e',
         style: const TextStyle(fontSize: 12, color: AppColors.danger),
       ),
-      data: (items) {
+      data: (todos) {
+        final items = todos.where((p) => p.platform == platform).toList();
         if (items.isEmpty) {
-          return const Text(
-            'Nenhum portfólio cadastrado (veja os Ajustes).',
-            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+          return Text(
+            'Nenhum portfólio da $platform cadastrado. Sincronize nos Ajustes.',
+            style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
           );
         }
         return Wrap(

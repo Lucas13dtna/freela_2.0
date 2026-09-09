@@ -11,6 +11,10 @@ class SentProposal {
   final String leadUrl;
   final String author;
   final double bidAmount;
+  /// A moeda deste valor. Default BRL para tolerar um backend antigo —
+  /// e porque tudo que ja existe e da Workana, em reais.
+  final String currency;
+
   final DateTime? sentAt;
   final DateTime? repliedAt;
 
@@ -20,6 +24,7 @@ class SentProposal {
     required this.leadUrl,
     required this.author,
     required this.bidAmount,
+    this.currency = 'BRL',
     required this.sentAt,
     required this.repliedAt,
   });
@@ -30,6 +35,7 @@ class SentProposal {
     leadUrl: j['lead_url'] as String? ?? '',
     author: j['author'] as String? ?? '',
     bidAmount: (j['bid_amount'] as num?)?.toDouble() ?? 0,
+    currency: j['currency'] as String? ?? 'BRL',
     sentAt: j['sent_at'] == null
         ? null
         : DateTime.tryParse(j['sent_at'] as String),
@@ -52,6 +58,10 @@ class DecidedProposal {
   final String leadUrl;
   final String author;
   final double bidAmount;
+  /// A moeda deste valor. Default BRL para tolerar um backend antigo —
+  /// e porque tudo que ja existe e da Workana, em reais.
+  final String currency;
+
 
   /// O valor RENEGOCIADO, quando ganha. Costuma diferir do proposto.
   final double? wonAmount;
@@ -74,6 +84,7 @@ class DecidedProposal {
     required this.leadUrl,
     required this.author,
     required this.bidAmount,
+    this.currency = 'BRL',
     required this.wonAmount,
     required this.sentAt,
     required this.repliedAt,
@@ -89,6 +100,7 @@ class DecidedProposal {
     leadUrl: j['lead_url'] as String? ?? '',
     author: j['author'] as String? ?? '',
     bidAmount: (j['bid_amount'] as num?)?.toDouble() ?? 0,
+    currency: j['currency'] as String? ?? 'BRL',
     wonAmount: (j['won_amount'] as num?)?.toDouble(),
     sentAt: j['sent_at'] == null
         ? null
@@ -165,7 +177,16 @@ class SentData {
   final List<SentProposal> proposals;
   final Funnel funnel;
 
-  const SentData({required this.proposals, required this.funnel});
+  /// A economia das propostas onde elas CUSTAM. `null` quando nao ha nenhuma
+  /// enviada na Upwork -- e so ela, porque na Workana `connects_spent` e 1
+  /// fixo e uma metrica sobre um numero fixo e ruido.
+  final ConnectsEconomics? connects;
+
+  const SentData({
+    required this.proposals,
+    required this.funnel,
+    this.connects,
+  });
 
   factory SentData.fromJson(Map<String, dynamic> j) => SentData(
     proposals: (j['proposals'] as List)
@@ -174,7 +195,55 @@ class SentData {
     funnel: Funnel.fromJson(
       ((j['funnel'] as Map?) ?? const {}).cast<String, dynamic>(),
     ),
+    connects: j['connects'] == null
+        ? null
+        : ConnectsEconomics.fromJson(
+            (j['connects'] as Map).cast<String, dynamic>(),
+          ),
   );
+}
+
+/// Quanto custa GANHAR um contrato, em connects.
+///
+/// O denominador sao os contratos ganhos e o numerador e o gasto INTEIRO,
+/// inclusive nas propostas perdidas -- e e isso que faz dele um custo de
+/// aquisicao. Contar so a proposta vencedora diria "9 connects" quando o custo
+/// real de chegar la foi noventa.
+class ConnectsEconomics {
+  final String platform;
+  final int sent;
+  final int won;
+  final int connects;
+  final double revenue;
+  final String currency;
+
+  /// `null` enquanto nao houve vitoria. Zero seria a mentira agradavel -- "nao
+  /// custa nada ganhar" -- e e justamente o estado inicial.
+  final double? connectsPerWin;
+  final double? revenuePerWin;
+
+  const ConnectsEconomics({
+    required this.platform,
+    required this.sent,
+    required this.won,
+    required this.connects,
+    required this.revenue,
+    required this.currency,
+    this.connectsPerWin,
+    this.revenuePerWin,
+  });
+
+  factory ConnectsEconomics.fromJson(Map<String, dynamic> j) =>
+      ConnectsEconomics(
+        platform: j['platform'] as String? ?? '',
+        sent: j['sent'] as int? ?? 0,
+        won: j['won'] as int? ?? 0,
+        connects: j['connects'] as int? ?? 0,
+        revenue: (j['revenue'] as num?)?.toDouble() ?? 0,
+        currency: j['currency'] as String? ?? 'USD',
+        connectsPerWin: (j['connects_per_win'] as num?)?.toDouble(),
+        revenuePerWin: (j['revenue_per_win'] as num?)?.toDouble(),
+      );
 }
 
 /// Estado da entrega dos contratos fechados para a MoveSet Metrics.

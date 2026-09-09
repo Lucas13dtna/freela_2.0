@@ -30,7 +30,7 @@ from freela.services.taxonomy import TaxonomyConfig
 
 AGORA = datetime(2026, 7, 14, 12, 0)
 
-#: As skills que a Workana atribui a QUASE TODO projeto de vídeo — inclusive
+#: As skills que a Workana atribui a QUASE QUALQUER projeto de vídeo — inclusive
 #: "editar gameplay". Capturado do site real: elas não discriminam nada.
 SKILLS_GENERICAS = ["Animação", "Motion Graphics", "Adobe After Effects", "Edição de vídeo"]
 

@@ -86,6 +86,17 @@ DEFAULT_SETTINGS: dict[str, object] = {
     #: A cada N envios, uma pausa longa (15-40 min). É o café, o almoço, a
     #: reunião — o buraco que toda agenda real tem e nenhuma agenda de robô tem.
     "queue_long_pause_every": 5,
+    #: Teto de CONNECTS por dia. 0 = sem limite, e é o valor global de propósito:
+    #: só existe onde a proposta custa. Na Workana a conexão é barata e sem teto,
+    #: e `connects_spent` é gravado como 1 fixo — somá-la a qualquer coisa daria
+    #: um número sem significado. A Upwork recebe um valor de verdade por
+    #: `platform_settings`.
+    #:
+    #: Não é redundante com `queue_max_per_day`: o custo VARIA por vaga (9 na que
+    #: medimos; a Upwork cobra de 2 a 16 conforme o orçamento do projeto), então
+    #: um teto de propostas não é um teto de caixa. "2 propostas por dia" pode
+    #: ser 8 ou 32 connects, e o saldo medido era 32.
+    "connects_budget_per_day": 0,
     #
     # Houve aqui uma janela de horário ("só envia entre 8h e 20h"). Saiu: o que
     # entra na fila é para ser enviado, e um freio que segura a fila até o dia
@@ -102,7 +113,25 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "search_stagger_max_seconds": 1.6,
     # Polling
     "polling_enabled": False,
-    "polling_interval_minutes": 10,
+    #: 15 min, e não 10, por causa de um achado do reconhecimento da Upwork
+    #: (06/09/2026): a posição na lista do cliente é decidida por um LEILÃO de
+    #: Connects, não pela ordem de chegada. Correr por segundos não compra nada
+    #: e ainda entrega o padrão de "superhuman velocity" que a plataforma bane.
+    "polling_interval_minutes": 15,
+    #: Quantas páginas o POLL varre. Uma, e não as três da busca manual: poll é
+    #: frescor, não cobertura — a página 1 por recência já traz tudo o que
+    #: apareceu desde o ciclo anterior, e cada página a mais é tempo segurando
+    #: o lock do navegador.
+    "poll_pages": 1,
+    #: Pausa noturna do POLL, em horas (0-23). `None` = varre o dia todo.
+    #: Existe para a Upwork: "spending Connects at all hours without a break" é
+    #: gatilho documentado de revisão manual. A fila de ENVIO segue sem janela —
+    #: aquela saiu a seu pedido, e o motivo continua valendo.
+    "poll_hour_start": None,
+    "poll_hour_end": None,
+    #: Quanto tempo um lead intocado sobrevive sem reaparecer numa varredura.
+    #: Só vale no modo poll; a busca manual continua descartando na hora.
+    "lead_ttl_hours": 6,
     "notify_min_score": 75,
     # Busca: quantas páginas da listagem varrer por vez. Três páginas ≈ 60
     # projetos. Varridas EM PARALELO, uma aba por página (ver o escalonamento
@@ -152,6 +181,60 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "deixando claro que sou um freelancer de ticket médio/alto que entrega "
         "vídeos que geram resultados reais e mensuráveis."
     ),
+    #: O IDIOMA da proposta, por plataforma. Governa três coisas de uma vez: qual
+    #: template é escolhido, em que língua sai a frase de `%service`, e a
+    #: instrução de idioma que vai no prompt da IA.
+    #:
+    #: Um ajuste só, e não três, porque as três decisões são a MESMA decisão —
+    #: separá-las permitiria um template em inglês com a frase de serviço em
+    #: português, que é pior do que qualquer uma das duas escolhas puras.
+    #:
+    #: Global "pt" e override "en" na Upwork: um cliente americano recebendo uma
+    #: proposta em português não lê a proposta.
+    "proposal_language": "pt",
+    #: As opções do "How long will this project take?" da Upwork.
+    #:
+    #: Isto é uma SEMENTE, não uma verdade: são as durações padrão da Upwork,
+    #: escritas de memória, e este projeto já pagou caro por seletor escrito de
+    #: memória (a primeira versão do `upwork.yaml` acertou 2 de 11). A diferença
+    #: é que aqui o erro se corrige sozinho — o "Conferir no site" ABRE o
+    #: dropdown, lê o que está lá e sobrescreve esta lista.
+    #:
+    #: Existe para o dropdown da tela não nascer vazio: um campo de texto livre
+    #: exigia que você digitasse a string exata, e digitar errado deixava o
+    #: campo em branco no formulário.
+    #: O SEU perfil na Upwork — é de lá que os portfólios são lidos.
+    #:
+    #: A alternativa era abrir o formulário de proposta de um projeto qualquer,
+    #: como se faz na Workana (onde os portfólios SÓ existem lá dentro). Não
+    #: serve aqui por dois motivos, e o segundo foi medido em 09/09/2026: a
+    #: Upwork RECUSA abrir o formulário quando o saldo não cobre a vaga e mostra
+    #: um modal "Buy Connects" no lugar — então a sincronização dependia de ter
+    #: connects para uma operação que não gasta nenhum.
+    #:
+    #: Não dá para descobrir sozinho: nenhuma listagem tem link para o próprio
+    #: perfil (conferido nas três capturas), ele fica atrás do menu da conta.
+    #: Este valor veio da captura do próprio Lucas; se a conta mudar, é editar.
+    "upwork_profile_url": "https://www.upwork.com/freelancers/~01277716d0d4c4f9ca",
+    #: As frequências do "Schedule a rate increase", das vagas por hora.
+    #:
+    #: Ninguém escolhe entre elas: desde 09/09/2026 o app sempre recusa o
+    #: aumento programado, marcando "Never". Esta lista é DIAGNÓSTICO — o rótulo
+    #: da recusa nunca apareceu em captura nenhuma (as opções são um componente
+    #: Vue e só existem com o dropdown aberto), então `sri_never_texts` no
+    #: `upwork.yaml` é uma lista de candidatos, e o dia em que nenhum casar esta
+    #: aqui é o que diz qual é o rótulo certo, sem precisar capturar de novo.
+    #:
+    #: VAZIA de propósito, ao contrário das durações: inventar rótulos seria
+    #: repetir o erro que o `upwork.yaml` já cometeu.
+    "upwork_rate_increase_every_options": [],
+    "upwork_duration_options": [
+        "Less than 1 month",
+        "1 to 3 months",
+        "3 to 6 months",
+        "More than 6 months",
+    ],
+
     # Impostos: o Lucas não paga imposto — só a comissão da plataforma
     # (`platforms.fee_percent`). Fica em 0; é configurável caso um dia mude.
     "tax_percent": 0.0,
@@ -467,8 +550,282 @@ DEFAULT_SETTINGS: dict[str, object] = {
     },
     #: Usado quando o tier não tem valor configurado.
     "bid_default_amount": 600.0,
+    # ------------------------------------------------------------------
+    # VALOR POR HORA — por tier, para projetos cotados por hora.
+    #
+    # Antes, projeto por hora sempre caía em revisão manual: propor um valor
+    # FECHADO num trabalho cobrado por hora é um erro categórico. Isso continua
+    # certo; o que faltava era responder a pergunta CERTA ("quanto vale a minha
+    # hora neste tipo de trabalho?") em vez de se recusar a responder a errada.
+    #
+    # Vazio para a Workana de propósito: sem taxa configurada, o comportamento
+    # é o de sempre (revisão manual), então nada muda até o Lucas preencher.
+    # A Upwork recebe a versão em USD via `platform_settings`.
+    # ------------------------------------------------------------------
+    "hourly_rates_by_tier": {},
     # Frescor: um lead perde metade do valor deste modificador a cada N horas.
     "score_freshness_halflife_hours": 6.0,
     # Concorrência: acima deste número de propostas, o modificador zera.
     "score_competition_saturation": 20,
+    #: Pontos descontados do total quando a concorrência satura. ZERO no global
+    #: (a Workana pontua como sempre); a Upwork recebe um valor de verdade, por
+    #: `platform_settings`. É o único fator que atravessa a banda da classe —
+    #: ver `ScoreConfig.competition_penalty`.
+    "score_competition_penalty": 0.0,
+    # ------------------------------------------------------------------
+    # Ajustes que valem DIFERENTE por plataforma: {"upwork": {"chave": v}}.
+    #
+    # UMA chave, e não um prefixo por ajuste (`upwork_queue_max_per_day`).
+    # `PATCH /settings` valida contra este dicionário, então com prefixos cada
+    # plataforma nova multiplicaria as chaves — e `bid_amounts_by_tier` sozinho
+    # já tem seis. Aninhado, é uma chave nova para sempre.
+    #
+    # E a migração é ZERO: nada na tabela `settings` é tocado. Os globais que já
+    # estão lá continuam sendo os valores efetivos da Workana, byte a byte,
+    # porque ela simplesmente não tem override. O global não é "o valor da
+    # Workana" — é o default de quem não sobrescreveu.
+    "platform_settings": {},
 }
+
+#: As chaves que aceitam override por plataforma. Fora desta lista o valor é
+#: global, e é de propósito: não faz sentido ter uma chave da API da Anthropic
+#: por plataforma.
+#:
+#: Só entram aqui chaves que EXISTEM em DEFAULT_SETTINGS — `test_platform_settings`
+#: trava isso. Uma chave sobrescrevível que não existe teria fallback para
+#: `None` e ninguém perceberia até o valor faltar em produção.
+def _com_ingles() -> None:
+    """Funde o léxico EN nos defaults, uma vez, no import.
+
+    Feito em código e não à mão nas listas porque as duas metades têm origens
+    diferentes: a portuguesa veio do histórico do Lucas na Workana, a inglesa da
+    Upwork. Mantê-las separadas na fonte deixa claro o que é de onde — e a
+    migração do banco reaproveita exatamente as mesmas listas, em vez de repetir
+    os termos num segundo lugar que vai divergir.
+    """
+    termos = DEFAULT_SETTINGS["taxonomy_terms"]
+    for tier, extras in TAXONOMY_TERMS_EN.items():
+        existentes = termos.setdefault(tier, [])
+        existentes.extend(t for t in extras if t not in existentes)
+
+    for chave, extras in (
+        ("taxonomy_business_terms", TAXONOMY_BUSINESS_TERMS_EN),
+        ("taxonomy_person_terms", TAXONOMY_PERSON_TERMS_EN),
+        ("taxonomy_launch_terms", TAXONOMY_LAUNCH_TERMS_EN),
+    ):
+        atual = DEFAULT_SETTINGS[chave]
+        atual.extend(t for t in extras if t not in atual)
+
+
+#: Termos em INGLÊS, para a Upwork. Entram nas MESMAS listas do português.
+#:
+#: Um sistema paralelo seria pior: `classify_work` percorre `TIER_ORDER` e para
+#: no primeiro tier que casa, então dois léxicos independentes dariam duas
+#: classificações do mesmo texto — que é exatamente o problema que a taxonomia
+#: unificada veio resolver (ver o cabeçalho de `services/pricing.py`).
+#:
+#: A regra de poda vale igual, e é o que separa isto de uma lista de palavras:
+#: termo que casa em qualquer briefing não entra. Fora ficaram `video` (casa
+#: tudo), `app` e `demo` (a lição do "aplicativo" no v1: uma animação de 6
+#: segundos virava explicativo de R$ 1.500), `walkthrough` sozinho (casa
+#: gameplay), `clips` e `anniversary` sozinho (casa aniversário de empresa, que
+#: é institucional, não pessoal).
+TAXONOMY_TERMS_EN: dict[str, list[str]] = {
+    "explicativo": [
+        "product demo",
+        "product walkthrough",
+        "platform demo",
+        "how it works",
+        "screencast",
+        "tech explainer",
+        "animated explainer",
+        "live action explainer",
+        "product tour",
+    ],
+    "animado": [
+        "2d animation",
+        "3d animation",
+        "character animation",
+        "kinetic typography",
+        "lottie",
+        "rigging",
+        "storyboard",
+        "motion comic",
+    ],
+    "institucional": [
+        "corporate",
+        "company profile",
+        "sales video",
+        "brand video",
+        "testimonial",
+        "training",
+        "infographic",
+    ],
+    "edicao": [
+        "editing",
+        "editor",
+        "short form",
+        "short-form",
+        "subtitles",
+        "captions",
+        "color grading",
+        "b-roll",
+        "footage",
+        "talking head",
+        "voice over",
+        "voiceover",
+        "youtube",
+        "ad creative",
+        "paid social",
+        "ugc",
+    ],
+    "pessoal": [
+        "wedding",
+        "birthday",
+        "graduation",
+        "save the date",
+        "tribute",
+        "baby shower",
+        "manga",
+        "fan edit",
+        "personal project",
+    ],
+}
+
+#: Público EMPRESA, em inglês.
+TAXONOMY_BUSINESS_TERMS_EN: list[str] = [
+    "our company", "our product", "our brand", "our platform", "our startup",
+    "our team", "our clients", "our agency", "our software", "our saas",
+    "our service", "our services", "our business", "our store",
+    "we are a", "we are an", "we're a", "we're an",
+    "inc", "llc", "ltd",
+]
+
+#: Público PESSOA, em inglês.
+TAXONOMY_PERSON_TERMS_EN: list[str] = [
+    "my wedding", "our wedding", "my birthday", "my graduation", "my channel",
+    "my profile", "for me", "personal use", "personal project", "my family",
+    "my friend", "a gift for", "surprise for",
+]
+
+#: Sinal de LANÇAMENTO, em inglês.
+TAXONOMY_LAUNCH_TERMS_EN: list[str] = [
+    "launch", "launching", "product launch", "new product",
+    "we are launching", "we're launching", "go to market", "go-to-market",
+    "investors", "fundraising", "seed round",
+]
+
+
+_com_ingles()
+
+
+# ---------------------------------------------------------------------------
+# Os textos EM INGLÊS da Upwork.
+#
+# Não são tradução dos de português, e a diferença é de mercado, não de idioma:
+# "150+ projetos na Workana" não significa nada para um cliente americano, e a
+# Upwork já mostra o perfil dele lá — repetir o número seria redundante.
+#
+# São SEMENTES, não ajustes: `_migrate_textos_em_ingles` os copia para
+# `platform_settings["upwork"]`, e a partir daí quem manda é o banco, editável
+# na mesma tela que os de português. Fora de `DEFAULT_SETTINGS` de propósito —
+# lá dentro virariam duas chaves globais que ninguém lê.
+# ---------------------------------------------------------------------------
+
+UPWORK_AI_PROFILE_EN = (
+    "You write proposals for Lucas, a Brazilian motion designer who "
+    "specializes in ANIMATED EXPLAINER VIDEOS for technology companies "
+    "(SaaS, B2B, startups, fintech). He also does corporate/brand videos, "
+    "2D animation and motion graphics, and straightforward editing when the "
+    "job is about volume.\n"
+    "Tone: professional, direct and human — never robotic or template-like. "
+    "Write in the first person, as Lucas. Always in natural American English. "
+    "Mention that the quoted price is a starting point and gets adjusted with "
+    "the final scope. Goal: a short proposal, specific to this brief, that "
+    "shows he actually READ the project — not something anyone would recognize "
+    "as pasted."
+)
+
+UPWORK_AI_DRAFT_GUIDANCE_EN = (
+    "- Keep it very short and concrete, always framed around the results the "
+    "video will produce for the client.\n"
+    "- It is fine to note that the quote sits above the posted range, making "
+    "clear he is a mid/high-ticket freelancer who delivers video that drives "
+    "measurable results.\n"
+    "- Open with something specific from THIS brief. Never open with \"I am the "
+    "perfect fit\" or any variation of it: on Upwork the client sees the first "
+    "two lines in a list of proposals, and a generic opening is where most of "
+    "them stop reading."
+)
+
+#: O corpo do template em inglês da Upwork. Mesmos marcadores do de português
+#: (`%client`, `%service`) — é o mesmo mecanismo, só que na outra língua.
+UPWORK_TEMPLATE_EN = (
+    "Hi %client,\n\n"
+    "I read your brief and this is exactly the kind of project I work on — I "
+    "produce %service for tech companies.\n\n"
+    "Happy to walk you through how I'd approach it. The price below is a "
+    "starting point and we can adjust it once the scope is settled.\n\n"
+    "Lucas"
+)
+
+
+PLATFORM_OVERRIDABLE: frozenset[str] = frozenset(
+    {
+        # Ritmo da fila: a Upwork precisa ser mais lenta e ter teto menor.
+        "queue_interval_min_seconds",
+        "queue_interval_max_seconds",
+        "queue_max_per_day",
+        "queue_long_pause_every",
+        "connects_budget_per_day",
+        # Preço: moedas diferentes, âncoras de mercado diferentes.
+        "bid_amounts_by_tier",
+        "bid_default_amount",
+        "hourly_rates_by_tier",
+        "min_acceptable_price",
+        # Busca e polling.
+        "search_pages",
+        "polling_enabled",
+        "polling_interval_minutes",
+        "poll_pages",
+        "poll_hour_start",
+        "poll_hour_end",
+        "lead_ttl_hours",
+        "notify_min_score",
+        # A IA escreve em português na Workana e em inglês na Upwork — são
+        # textos diferentes, não traduções um do outro.
+        "ai_profile",
+        "ai_draft_guidance",
+        "proposal_language",
+        # Concorrência: onde a proposta CUSTA, o número de candidatos pesa
+        # muito mais. Na Workana a conexão é barata; na Upwork são 9 connects.
+        "score_modifier_weights",
+        "score_competition_saturation",
+        "score_competition_penalty",
+    }
+)
+
+
+#: Chaves que NÃO herdam o global: ausência de override significa desligado.
+#:
+#: Hoje é uma só — o interruptor que faz o app agir sozinho. Para ele, herdar é
+#: sempre errado, e o motivo é que "o padrão de todas as plataformas" não é uma
+#: ideia que exista aqui: ligar a busca automática é uma decisão sobre um site
+#: específico — o ritmo dele, o risco de banimento dele, o custo de errar nele.
+#:
+#: Medido em 08/09/2026: ligar a busca automática na aba da Workana gravava na
+#: chave GLOBAL, e ela passava a valer também na Upwork, que não tinha override
+#: e portanto herdava — abrindo uma janela do Chrome que ninguém pediu.
+#:
+#: Continua sendo um conjunto, e não um `if` num lugar só, porque o segundo
+#: interruptor é questão de tempo e o erro que ele causaria é silencioso.
+#:
+#: A regra vale só para o interruptor. Os portões numéricos ao redor dele
+#: (`polling_interval_minutes`, `notify_min_score`) continuam herdando, porque
+#: só são lidos depois que ele já está ligado — herdar um intervalo não faz o
+#: app agir, só descreve como ele agiria.
+PLATFORM_EXCLUSIVE: frozenset[str] = frozenset(
+    {
+        "polling_enabled",
+    }
+)

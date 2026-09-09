@@ -44,6 +44,9 @@ class SentProposal:
     bid_amount: float
     sent_at: datetime | None
     replied_at: datetime | None
+    #: A moeda CONGELADA no enfileiramento. Sem ela a UI escreveria "R$"
+    #: num valor em dolar, que nao quebra nada e engana quem le.
+    currency: str = "BRL"
 
 
 @dataclass
@@ -68,6 +71,9 @@ class DecidedProposal:
     outcome_at: datetime | None
     outcome_auto: bool
     score_at_send: int
+    #: A moeda CONGELADA no enfileiramento. Sem ela a UI escreveria "R$"
+    #: num valor em dolar, que nao quebra nada e engana quem le.
+    currency: str = "BRL"
 
 
 def _lead_of(session: Session, p: Proposal) -> Lead | None:
@@ -88,6 +94,7 @@ def _proposal_view(session: Session, p: Proposal) -> SentProposal:
         bid_amount=p.bid_amount,
         sent_at=p.sent_at,
         replied_at=p.replied_at,
+        currency=p.currency or "BRL",
     )
 
 
@@ -106,6 +113,7 @@ def _decided_view(session: Session, p: Proposal) -> DecidedProposal:
         outcome_at=p.outcome_at,
         outcome_auto=bool(p.outcome_auto),
         score_at_send=p.score_at_send,
+        currency=p.currency or "BRL",
     )
 
 

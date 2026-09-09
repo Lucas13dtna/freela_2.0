@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../leads/platform_tabs.dart';
 import '../../models/status.dart';
 import 'activity_panel.dart';
 
@@ -19,7 +20,10 @@ class StatusBar extends ConsumerWidget {
     // discreto ao lado dos outros seria ignorado exatamente na hora errada.
     final s = status.value;
     if (s != null && s.blocked) {
-      return _BlockedBanner(reason: s.blockReason);
+      return _BlockedBanner(
+        reason: s.blockReason,
+        platform: s.blockedPlatform,
+      );
     }
     if (s != null && s.manualHold) {
       return const _ManualHoldBanner();
@@ -63,7 +67,12 @@ class StatusBar extends ConsumerWidget {
 /// isso o app não se libera sozinho: quem diz que resolveu é você.
 class _BlockedBanner extends ConsumerWidget {
   final String reason;
-  const _BlockedBanner({required this.reason});
+
+  /// QUAL plataforma caiu. Sem isto o banner dizia "a Workana pediu
+  /// verificação" mesmo quando quem pediu era a Upwork, e o botão levava ao
+  /// site errado — no exato momento em que ir ao lugar certo mais importa.
+  final String platform;
+  const _BlockedBanner({required this.reason, required this.platform});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -80,9 +89,10 @@ class _BlockedBanner extends ConsumerWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Automação parada: a Workana pediu verificação.',
-                  style: TextStyle(
+                Text(
+                  'Automação parada: a ${platformInfo(platform).label} pediu '
+                  'verificação.',
+                  style: const TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w700,
                     fontSize: 13,
@@ -90,8 +100,10 @@ class _BlockedBanner extends ConsumerWidget {
                 ),
                 Text(
                   reason.isEmpty
-                      ? 'Abra a Workana, resolva o desafio e libere aqui.'
-                      : '$reason — resolva na Workana e libere aqui.',
+                      ? 'Abra a ${platformInfo(platform).label}, resolva o '
+                            'desafio e libere aqui.'
+                      : '$reason — resolva na ${platformInfo(platform).label} '
+                            'e libere aqui.',
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
@@ -101,7 +113,7 @@ class _BlockedBanner extends ConsumerWidget {
           const SizedBox(width: 12),
           TextButton(
             onPressed: () async {
-              await ref.read(apiProvider).openLogin();
+              await ref.read(apiProvider).openLogin(platform: platform);
               ref.invalidate(statusProvider);
             },
             style: TextButton.styleFrom(foregroundColor: Colors.white),

@@ -108,6 +108,19 @@ class ScoreConfig:
     freshness_halflife_hours: float = 6.0
     competition_saturation: int = 20
 
+    #: Pontos descontados do total quando a concorrência está SATURADA.
+    #:
+    #: Diferente dos modificadores, que só reordenam DENTRO da banda: este sai
+    #: do total e portanto atravessa bandas. Existe porque na Upwork a proposta
+    #: custa dinheiro — 9 connects de um saldo de 32 —, e ali "o projeto é do
+    #: tipo que eu quero" deixa de bastar: um explicativo de SaaS com 50+
+    #: propostas é pior aposta que uma edição fresca com duas.
+    #:
+    #: ZERO por padrão, e isso é a não-regressão: a Workana continua pontuando
+    #: exatamente como antes, porque lá a conexão é barata e sem teto, e a
+    #: banda da classe é a informação que importa.
+    competition_penalty: float = 0.0
+
     # ---- Orçamento ----
     #: O projeto rende, na prática, um pouco mais que METADE do piso anunciado.
     #: O teto da faixa é inflado e é ignorado.
@@ -291,6 +304,16 @@ def score_lead(
     posicao = max(0.0, min(1.0, posicao))
     total = piso + (teto - piso) * posicao
 
+    # A penalidade por concorrência, que ATRAVESSA a banda.
+    #
+    # Proporcional ao quanto a concorrência já saturou: `f_con == 1` (ninguém
+    # se candidatou) não desconta nada, `f_con == 0` (saturado) desconta tudo.
+    # Aplicada depois da banda de propósito — dentro dela, um projeto do tipo
+    # certo com 50+ propostas continuaria acima de um do tipo pior com duas, e
+    # é exatamente essa ordem que faz gastar connects à toa.
+    penalidade = cfg.competition_penalty * (1.0 - f_con)
+    total -= penalidade
+
     breakdown = {
         "total": round(total, 1),
         "classe": {
@@ -309,7 +332,15 @@ def score_lead(
         # Os quatro modificadores. `fracao` é 0–1; `peso` é o quanto ela conta
         # na posição dentro da banda. Nenhum deles pode tirar o lead da banda.
         "frescor": {"fracao": round(f_fre, 3), "peso": w.freshness, **d_fr},
-        "concorrencia": {"fracao": round(f_con, 3), "peso": w.competition, **d_co},
+        "concorrencia": {
+            "fracao": round(f_con, 3),
+            "peso": w.competition,
+            # Explicitado no breakdown: sem isto, um lead que caiu 25 pontos
+            # pela penalidade não teria como explicar de onde veio a queda, e a
+            # tela mostra o breakdown justamente para não haver score mágico.
+            "penalidade": round(penalidade, 1),
+            **d_co,
+        },
         "cliente": {"fracao": round(f_cli, 3), "peso": w.client, **d_cl},
         "orcamento": {"fracao": round(f_orc, 3), "peso": w.budget, **d_or},
     }

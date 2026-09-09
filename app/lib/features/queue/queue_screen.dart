@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/api.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/queue_item.dart';
 import 'sent_section.dart';
+import '../../core/money.dart';
+import '../leads/enqueue_dialog.dart';
 
 /// A fila de propostas.
 ///
@@ -120,6 +123,73 @@ class _Item extends ConsumerWidget {
   final QueueItem item;
   const _Item({required this.item});
 
+  /// Onde vale a pena conferir antes de enviar.
+  ///
+  /// Só a Upwork, hoje, e o critério é o custo: lá a proposta custa 9 connects
+  /// de um saldo de 32; na Workana a conexão é barata e sem teto, e um botão a
+  /// mais no cartão custaria mais atenção do que economiza. Lista de quem TEM,
+  /// como os entregáveis — o padrão é a ausência.
+  bool get _temConferencia => item.leadUrl.contains('upwork.com');
+
+  /// Reabre o MESMO diálogo de enfileirar, já preenchido.
+  ///
+  /// Em vez de um segundo editor aqui dentro: os campos que só existem lá
+  /// (portfólios, anexos, e os da plataforma) ficariam inalcançáveis, e dois
+  /// editores divergiriam na primeira vez que alguém mexesse em um deles.
+  ///
+  /// Precisa do LEAD, que o item da fila não carrega — ele traz só o título.
+  /// Busca na lista de leads; se o lead já saiu da listagem, avisa em vez de
+  /// abrir um diálogo pela metade.
+  /// Preenche a proposta no navegador e para, para você conferir e enviar.
+  ///
+  /// Existe pela economia da Upwork: 9 connects por proposta de um saldo de 32
+  /// são TRÊS tentativas. Um campo obrigatório que o preenchimento erre não
+  /// devolve "faltou o campo X" — devolve "o formulário continuou na tela", e o
+  /// saldo já foi. Isto valida cada seletor contra o site real por zero
+  /// connects, e continua útil depois como o caminho de "quero olhar esta
+  /// aqui antes".
+  ///
+  /// A proposta NÃO muda de estado: se você fechar sem enviar, nada aconteceu.
+  Future<void> _conferir(BuildContext context, WidgetRef ref) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+      const SnackBar(content: Text('Preenchendo no navegador...')),
+    );
+    try {
+      final msg = await ref.read(apiProvider).previewQueued(item.id);
+      messenger.showSnackBar(
+        SnackBar(content: Text(msg), duration: const Duration(seconds: 8)),
+      );
+    } on ApiException catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Não consegui preencher: ${e.message}')),
+      );
+    }
+    ref.invalidate(statusProvider);
+  }
+
+  Future<void> _editar(BuildContext context, WidgetRef ref) async {
+    final leads = ref.read(leadsProvider).value ?? const [];
+    final lead = leads.where((l) => l.id == item.leadId).firstOrNull;
+
+    if (lead == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'O lead saiu da listagem. Busque de novo na plataforma para editar '
+            'esta proposta.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (_) => EnqueueDialog(lead: lead, editando: item),
+    );
+  }
+
   /// Confirma antes de marcar. Um clique errado aqui não some com a proposta —
   /// ela deixa de ser enviada e você só descobre não vendo resposta nenhuma.
   Future<void> _confirmarEnvioManual(
@@ -194,7 +264,7 @@ class _Item extends ConsumerWidget {
                   borderRadius: BorderRadius.circular(5),
                 ),
                 child: Text(
-                  'R\$ ${item.bidAmount.toStringAsFixed(0)}',
+                  formatMoney(item.bidAmount, item.currency),
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w800,
@@ -210,19 +280,26 @@ class _Item extends ConsumerWidget {
                   color: AppColors.textMuted,
                 ),
               ),
-              if (item.isAuto) ...[
-                const SizedBox(width: 10),
-                const Text(
-                  '· enfileirado pelo app',
-                  style: TextStyle(fontSize: 12, color: AppColors.textMuted),
-                ),
-              ],
               const Spacer(),
               if (item.isFailed)
                 TextButton.icon(
                   onPressed: () => n.retry(item.id),
                   icon: const Icon(Icons.refresh, size: 16),
                   label: const Text('Tentar de novo'),
+                ),
+              // Só enquanto está na fila. Em SENDING o navegador já está
+              // preenchendo o formulário, e o backend recusa a edição.
+              if (item.isQueued)
+                TextButton.icon(
+                  onPressed: () => _editar(context, ref),
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('Editar'),
+                ),
+              if (item.isQueued && _temConferencia)
+                TextButton.icon(
+                  onPressed: () => _conferir(context, ref),
+                  icon: const Icon(Icons.preview_outlined, size: 16),
+                  label: const Text('Conferir no site'),
                 ),
               // Quando a Workana pede o CAPTCHA no meio do envio e você conclui
               // a proposta à mão, ela FOI — mas o app a devolveu para a fila e

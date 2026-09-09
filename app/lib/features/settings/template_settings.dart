@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../leads/platform_tabs.dart';
 import 'settings_screen.dart';
 
 /// O texto padrão da proposta — o que vem pré-preenchido no diálogo de
@@ -18,6 +19,9 @@ class TemplateSettings extends ConsumerStatefulWidget {
 }
 
 class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
+  String _plataforma = 'workana';
+  String? _carregadaPara;
+
   TextEditingController? _body;
   String _original = '';
   bool _saving = false;
@@ -35,9 +39,11 @@ class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
   Future<void> _save() async {
     setState(() => _saving = true);
     try {
-      await ref.read(apiProvider).updateTemplate(body: _body!.text);
+      await ref
+          .read(apiProvider)
+          .updateTemplate(body: _body!.text, platform: _plataforma);
       _original = _body!.text;
-      ref.invalidate(templateProvider);
+      ref.invalidate(templateProvider(_plataforma));
       ref.invalidate(leadsProvider); // a mensagem padrão dos leads muda junto
       if (mounted) {
         ScaffoldMessenger.of(
@@ -58,7 +64,9 @@ class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
     setState(() => _loadingPreview = true);
     try {
       // O preview renderiza o que está SALVO — avisa se há mudança pendente.
-      final texto = await ref.read(apiProvider).templatePreview();
+      final texto = await ref
+          .read(apiProvider)
+          .templatePreview(platform: _plataforma);
       if (mounted) setState(() => _preview = texto);
     } catch (e) {
       if (mounted) setState(() => _preview = 'Não foi possível gerar: $e');
@@ -68,7 +76,7 @@ class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
 
   @override
   Widget build(BuildContext context) {
-    final tpl = ref.watch(templateProvider);
+    final tpl = ref.watch(templateProvider(_plataforma));
 
     return SettingsCard(
       title: 'Texto padrão da proposta',
@@ -77,6 +85,24 @@ class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
           'quando a IA está desligada — e o ponto de partida quando ela está '
           'ligada. Você sempre pode editar antes de enviar.',
       children: [
+        // Um texto POR PLATAFORMA: a Upwork escreve em inglês e a Workana em
+        // português. O template dela já existia no banco desde a migração dos
+        // textos em inglês, e nenhuma tela o alcançava.
+        SettingsPlatformTabs(
+          atual: _plataforma,
+          onChanged: (p) => setState(() {
+            _plataforma = p;
+            // Trocar de aba descarta o campo: ele guarda o texto da OUTRA
+            // plataforma, e reaproveitá-lo salvaria o português no template em
+            // inglês no primeiro clique em Salvar.
+            _carregadaPara = null;
+            _body?.dispose();
+            _body = null;
+            _original = '';
+            _preview = null;
+          }),
+        ),
+        const SizedBox(height: 10),
         tpl.when(
           loading: () => const Padding(
             padding: EdgeInsets.all(8),
@@ -91,9 +117,12 @@ class _TemplateSettingsState extends ConsumerState<TemplateSettings> {
             style: const TextStyle(fontSize: 12, color: AppColors.danger),
           ),
           data: (t) {
-            // Só na primeira vez: não sobrescreve o que você está digitando.
-            _body ??= TextEditingController(text: t.body);
-            if (_original.isEmpty && t.body.isNotEmpty) _original = t.body;
+            // Só ao trocar de plataforma: não sobrescreve o que você digita.
+            if (_carregadaPara != _plataforma) {
+              _carregadaPara = _plataforma;
+              _body = TextEditingController(text: t.body);
+              _original = t.body;
+            }
 
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,

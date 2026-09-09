@@ -1,0 +1,540 @@
+# Seletores da Upwork.
+#
+# Cada chave é uma LISTA: o parser tenta cada seletor em ordem e usa o primeiro
+# que casar. Quando a Upwork mudar o HTML, edite este arquivo — não o Python.
+#
+# ORIGEM: HTML REAL, capturado da conta logada em 06/09/2026 com
+# `scripts/capture_raw.py` e guardado em `tests/fixtures/upwork_listing.html`.
+# Nada aqui é palpite — a primeira versão deste arquivo, escrita de memória,
+# acertou 2 de 11 seletores, e é por isso que a captura veio antes do código.
+#
+# REGRA DESTE ARQUIVO: prefira SEMPRE `[data-test="..."]`.
+# A listagem é Vue com classes geradas por build (`data-v-505caa91`), a mesma
+# doença do Contra descrita em `selectors.py`. Os `data-test` são os ganchos da
+# suíte de testes DELES e sobrevivem a redesenho; uma classe é dívida com
+# vencimento em semanas.
+
+meta:
+  base_url: "https://www.upwork.com"
+
+  # Marcador que só existe quando NÃO estamos logados.
+  logged_out_marker: "a[href*='/ab/account-security/login'], a[href*='/nx/signup']"
+  login_url: "https://www.upwork.com/ab/account-security/login"
+
+  # Marcador POSITIVO, que só existe LOGADO. Não é redundante com o de cima:
+  # a Upwork mostra PARTE da listagem para visitantes deslogados, e isso é pior
+  # do que falhar — a busca "funciona" com dados pobres (sem dossiê do cliente,
+  # sem saber se já nos candidatamos), e ninguém percebe. Exigir um marcador de
+  # sessão ativa transforma esse silêncio em erro.
+  #
+  # Não existe `[data-test="user-avatar"]` (esse foi um dos palpites errados).
+  # O que existe é o cartão de connects da barra lateral — e ele é, de quebra,
+  # onde o saldo mora.
+  # Vários, e não só o cartão de connects: ele é UM elemento da barra lateral, e
+  # uma página que renderize a lista sem ele (janela estreita, layout diferente,
+  # página sem resultados) faria a espera estourar em 20s e a busca morrer com
+  # "a listagem não renderizou" — foi o que aconteceu em 08/09/2026. A barra de
+  # navegação e o menu de conta existem em TODA página logada.
+  # `~=` porque estes `data-test` vêm com vários valores
+  # (`"profile_and_account ProfileAndAccount"`). O `sidebar-connects-card` saiu:
+  # ele existe no feed inicial e NÃO na busca, e era um dos motivos de a espera
+  # pela sessão se comportar diferente entre as duas páginas.
+  # Das DUAS listagens: `sidebar-connects-card` so existe no feed, `JobsList` so
+  # na busca. `~=` porque varios vem com multiplos valores.
+  logged_in_marker: "[data-test='ng-sidebar-nav'], [data-test~='profile_and_account'], [data-test='sidebar-connects-card'], [data-test='connects-section'], [data-test~='JobsList'], [data-test~='JobsPage']"
+
+  challenge_markers:
+    - "iframe[src*='recaptcha']"
+    - "iframe[src*='hcaptcha']"
+    - "iframe[src*='turnstile']"
+    - "iframe[title*='challenge']"
+    - "#challenge-running"
+    - "#cf-challenge-running"
+    - "div.g-recaptcha"
+    - "div.h-captcha"
+    - "form#challenge-form"
+    - "#px-captcha"              # PerimeterX, que a Upwork usa
+  # Nada aqui: diferente da Workana, o formulário de proposta da Upwork não tem
+  # widget-como-campo. Um desafio dentro dele é desafio de verdade.
+  embedded_markers: []
+
+  # INTERSTITIAL da Cloudflare: a tela "Verificando..." que passa SOZINHA.
+  #
+  # A Upwork põe isto na frente da busca com frequência. Ele não pede nada a
+  # ninguém — espera alguns segundos e navega para a página real. Tratá-lo como
+  # bloqueio (o que acontecia até 08/09/2026) fazia a busca falhar com
+  # "BLOQUEIO" e salvar uma evidência que mostrava a página de resultados já
+  # carregada, porque o screenshot vinha depois de ele ter passado.
+  #
+  # `_goto` ESPERA estes sumirem antes de julgar. O que exige interação
+  # (checkbox, imagens) não está aqui e continua parando tudo.
+  interstitial_markers:
+    - "iframe[src*='challenges.cloudflare.com']"
+    - "#cf-chl-widget"
+    - "div.cf-browser-verification"
+    - "#challenge-running"
+    - "#cf-challenge-running"
+
+  challenge_texts:
+    - "verifying you are human"
+    - "checking your browser"
+    - "unusual activity"
+    - "unusual traffic"
+    - "access denied"
+    - "are you a robot"
+    # A Cloudflare LOCALIZA a tela de verificação: no Brasil ela aparece em
+    # português, e a lista só com inglês deixaria passar o caso mais comum aqui.
+    - "verificando seu navegador"
+    - "verifique que voce e humano"
+    - "atividade incomum"
+    - "acesso negado"
+    # ⚠️ ESTE NÃO É CAPTCHA. Ver `suspension_texts` abaixo.
+    - "your account has been suspended"
+
+  # Textos que significam SUSPENSÃO, não desafio passageiro.
+  #
+  # Um captcha passa em duas horas; uma conta suspensa não passa. O disjuntor
+  # comum expira sozinho e volta a bater na mesma porta — que é o pior
+  # comportamento possível diante de uma suspensão, porque cada nova tentativa
+  # é mais evidência contra a conta. Ver `UpworkAdapter._check_challenge`.
+  suspension_texts:
+    - "your account has been suspended"
+    - "account suspended"
+
+  challenge_statuses: [403, 429, 503]
+
+# `sort=recency` NÃO é detalhe: o poll varre UMA página, e só faz sentido se a
+# página 1 for a mais recente. Ordenada por relevância, a varredura devolveria
+# sempre os mesmos projetos e nunca veria o que acabou de sair.
+search_urls:
+  # O FEED e o padrao, por decisao do Lucas (08/09/2026): e a pagina que ele
+  # abre quando entra na Upwork, ja filtrada pelo algoritmo a partir do perfil,
+  # e traz 30 projetos contra os 10 da busca. Uma busca por texto fixa ("explainer
+  # video") decidia por ele um recorte que nao era dele.
+  default: "https://www.upwork.com/nx/find-work/"
+  motion: "https://www.upwork.com/nx/search/jobs/?q=motion%20graphics&sort=recency"
+  animation: "https://www.upwork.com/nx/search/jobs/?q=2d%20animation&sort=recency"
+  editing: "https://www.upwork.com/nx/search/jobs/?q=video%20editing&sort=recency"
+
+listing:
+  # DUAS PÁGINAS, UM PARSER.
+  #
+  # A Upwork tem duas listagens com DOM completamente diferente:
+  #
+  #   * o FEED ("Best Matches", `/nx/find-work/`) — 30 projetos, escolhidos pelo
+  #     algoritmo deles a partir do perfil. É o padrão, por decisão do Lucas.
+  #   * a BUSCA (`/nx/search/jobs/?q=...`) — 10 projetos, filtro seu.
+  #
+  # Os dois conjuntos de seletores são DISJUNTOS: nenhum `data-test` do feed
+  # existe na busca e vice-versa. Por isso cabem na mesma cadeia — `chain()`
+  # tenta em ordem e usa o primeiro que casar, então cada página resolve para os
+  # seus. Feed primeiro por ser o padrão.
+  #
+  # Isso é o oposto de um acidente: escrever o parser contra UMA das duas e
+  # apontar a busca para a outra é exatamente o que aconteceu em 08/09/2026 —
+  # a varredura respondia HTTP 200 com zero projetos, sem erro nenhum. Com as
+  # duas na cadeia, trocar de página deixa de quebrar o parser.
+  #
+  # ⚠️ Vários `data-test` da BUSCA têm múltiplos valores separados por espaço
+  # (`"job-tile-title-link UpLink"`). Para esses, `~=`; com `=` não casa nada.
+  card:
+    - "[data-ev-sublocation='job_feed_tile']"     # feed
+    - "article[data-test='JobTile']"              # busca
+    - "[data-test='JobTile']"
+
+  # No FEED o uid está no próprio card; na BUSCA, num descendente. O adapter
+  # tenta o atributo do card antes de procurar dentro dele.
+  card_uid_selector:
+    - "[data-ev-opening_uid]"
+  card_uid_attribute: "data-ev-opening_uid"
+
+  title:
+    - "a[data-ev-label='link'][href^='/jobs/']"   # feed
+    - "[data-test~='job-tile-title-link']"        # busca
+    - "a[href^='/jobs/']"
+  title_fallback_attr_selector:
+    - "[data-test='job-save-button']"             # feed
+    - "[data-test~='JobActionSave']"              # busca
+  title_fallback_attribute: "aria-label"
+  title_fallback_prefix: "Save job "
+
+  link:
+    - "a[data-ev-label='link'][href^='/jobs/']"
+    - "[data-test~='job-tile-title-link']"
+    - "a[href^='/jobs/']"
+
+  # Feed: "8 hours ago". Busca: "Posted 5 minutes ago - Proposals: Fewer than 5"
+  # (data E concorrencia no mesmo bloco; `parse_relative_date` pega o primeiro
+  # par numero+unidade, que e a data).
+  #
+  # O `pubilshed` e um TYPO da Upwork. Mantido porque o seletor casa o que
+  # existe, nao o que deveria existir.
+  date:
+    - "[data-test='posted-on']"                   # feed
+    - "[data-test='job-pubilshed-date']"          # busca
+
+  bids:
+    - "[data-test='proposals-tier']"              # ambas
+
+  # Feed: "Hourly" | "Fixed-price". Busca: "Hourly" | "Fixed price" (com espaco).
+  job_type:
+    - "[data-test='job-type']"                    # feed
+    - "[data-test='job-type-label']"              # busca
+  # Feed: "$3,000". Busca: "Est. budget: / $500.00".
+  budget:
+    - "[data-test='budget']"                      # feed
+    - "[data-test='is-fixed-price']"              # busca
+  duration:
+    - "[data-test='duration']"                    # feed
+    - "[data-test='duration-label']"              # busca
+
+  contractor_tier:
+    - "[data-test='contractor-tier']"             # feed
+    - "[data-test='experience-level']"            # busca
+
+  description:
+    - "[data-test='job-description-text']"        # feed
+    - "[data-test~='JobDescription']"             # busca
+
+  skills:
+    - "[data-test='attr-item']"                   # feed
+    - "[data-test='token']"                       # busca
+
+  # Os dois trazem o texto acessivel do widget: "Rating is 4.8 out of 5."
+  client_rating:
+    - ".air3-rating"                              # feed
+    - "[data-test='total-feedback']"              # busca
+  # Feed: "United States". Busca: "Location / United Kingdom" (rotulo colado).
+  client_country:
+    - "[data-test='client-country']"              # feed
+    - "[data-test='location']"                    # busca
+  client_country_prefix: "Location"
+  # Feed: "$50K+ spent". Busca: "$0 / spent".
+  client_spent:
+    - "[data-test='client-spendings']"            # feed
+    - "[data-test='total-spent']"                 # busca
+  # ⚠️ Na BUSCA o `data-test` chama-se `payment-verified` MESMO QUANDO NAO E
+  # verificado: so o texto muda. Tratar a presenca do elemento como confirmacao
+  # daria todo cliente por verificado, e o portao de reputacao do autopilot
+  # passaria a aprovar qualquer um.
+  client_payment:
+    - "[data-test='payment-verification-status']" # feed
+    - "[data-test='payment-verified']"            # busca
+  client_payment_verified_text: "payment verified"
+  client_payment_unverified_text: "unverified"
+
+detail:
+  description:
+    - "[data-test='Description']"
+    - "[data-test='job-description']"
+  about_client:
+    - "[data-test='about-client-container']"
+  # "Send a proposal for: 9 Connects" — o custo, ANTES de abrir o formulário.
+  # É o que permite o orçamento de connects decidir sem gastar uma sessão.
+  connects_required_text: "send a proposal for"
+  # O "Apply now" e um BOTAO, nao um link (confirmado em `upwork_job.html`) --
+  # entao nao ha URL de formulario para montar, e o caminho e clicar, que e o
+  # que uma pessoa faz de qualquer jeito.
+  apply_button:
+    - "#submit-proposal-button"
+    - "button[aria-label*='Apply now']"
+    - "button:has-text('Apply now')"
+    - "a[href*='/apply']"
+
+account:
+  dashboard_url: "https://www.upwork.com/nx/find-work/"
+  # "Connects: 32". Vem de graça em toda listagem — não precisa de navegação
+  # própria, ao contrário do que a Workana exige.
+  connects_container:
+    - "[data-test='sidebar-connects-card']"
+    - "[data-test='connects-section']"
+
+
+# ---------------------------------------------------------------------------
+# ENVIO — o formulário "Submit a Proposal".
+#
+# ORIGEM: `tests/fixtures/upwork_apply.html`, capturado em 06/09/2026.
+#
+# ⚠️ Este formulário é o lugar onde a regra "prefira data-test" mais falha, e
+# não por descuido nosso: a Upwork simplesmente não pôs `data-test` na carta de
+# apresentação nem no botão de enviar. A carta se pega por `aria-labelledby` (um
+# gancho de acessibilidade, que é estável por ser contratual) e o botão por
+# TEXTO. Ambos ganham cadeia generosa de fallback, porque são os dois pontos em
+# que uma falha custa uma proposta.
+# ---------------------------------------------------------------------------
+
+proposal:
+  # O sinal de que o formulário TERMINOU de renderizar. É Vue: começar a
+  # preencher antes disto faz cada `fill` cair no vazio silenciosamente — foi
+  # o que quebrou o envio na Workana e o que aquele `time.sleep(1)` cego do v1
+  # escondia.
+  form_ready:
+    - "textarea[aria-labelledby='cover_letter_label']"
+    - "[data-test='currency-input']"
+
+  # A carta. Sem `data-test`; o `aria-labelledby` aponta para o <label> de id
+  # `cover_letter_label`, que é o rótulo visível "Cover Letter".
+  message:
+    - "textarea[aria-labelledby='cover_letter_label']"
+    - "section textarea"
+    - "textarea"
+
+  # O valor. DOIS formulários, ids DISJUNTOS -- o mesmo padrão das duas
+  # listagens, e pelo mesmo motivo: cada página resolve para o seu.
+  #
+  # ⚠️ Por ID, e não por `[data-test="currency-input"]` solto. Na vaga POR HORA
+  # existem TRÊS campos com esse `data-test`: a taxa que você propõe
+  # (`#step-rate`), a comissão da Upwork (`#fee-rate`) e o líquido
+  # (`#receive-step-rate`). Pegar "o primeiro" acertava por ACIDENTE de ordem —
+  # e o dia em que a Upwork reordenasse, a proposta sairia com o valor no campo
+  # da comissão, sem erro nenhum.
+  amount:
+    - "#milestone-amount-1"                      # preco fechado
+    - "#step-rate"                               # por hora
+    - "[data-test='currency-input']"
+    - "input[data-ev-label='currency_input']"
+
+  # MODO DE PAGAMENTO. O formulário abre em "By milestone" com um Milestone 1 já
+  # montado; deixar no default entrega ao cliente uma estrutura de marcos que
+  # ninguém revisou.
+  #
+  # Os <input type="radio"> têm classe `sr-only` — são invisíveis, e clicar
+  # neles direto falha com "element is not visible". Quem recebe o clique é o
+  # <label> que os contém, que é como uma pessoa também faria.
+  payment_project:
+    - "label:has(input[name='milestoneMode'][value='default'])"
+    - "label[data-test='checkbox-label']:has-text('By project')"
+  payment_milestone:
+    - "label:has(input[name='milestoneMode'][value='milestone'])"
+    - "label[data-test='checkbox-label']:has-text('By milestone')"
+  # Para CONFERIR que o clique pegou, em vez de clicar e torcer.
+  payment_project_input: "input[name='milestoneMode'][value='default']"
+
+  # Campos do marco — só existem no modo "By milestone".
+  milestone_description:
+    - "[data-test='milestone-description']"
+  milestone_due_date:
+    - "[data-test='milestone-due-date']"
+
+  # DURAÇÃO ("How long will this project take?"). Dropdown Vue, não <select>:
+  # abre ao clicar e as opções só existem no DOM depois disso. Por isso o
+  # adapter lê as opções da tela em vez de trazer uma lista fixa daqui — uma
+  # lista fixa que não casasse deixaria o campo em branco em silêncio.
+  duration_toggle:
+    - "[data-test='dropdown-toggle'][aria-labelledby='duration-label']"
+    - "[aria-labelledby='duration-label'][role='combobox']"
+  duration_option:
+    - "[role='option']"
+    - ".air3-menu-item"
+    - "li[role='menuitem']"
+
+  # Anexos.
+  attachments:
+    - "input[type='file']"
+
+  # BOOST — o lance em connects que compra posição na lista do cliente.
+  # Só é tocado quando `boost_connects > 0`; caso contrário o adapter nem
+  # procura o campo.
+  boost_input:
+    - "input[type='number'][placeholder='Connects']"
+
+  # PERGUNTAS DE TRIAGEM.
+  #
+  # O contêiner existe SEMPRE e vem VAZIO quando a vaga não tem perguntas — foi
+  # assim nas duas capturas. O detector é estrutural de propósito: "existe algum
+  # campo de entrada aqui dentro?", e não seletores de perguntas que eu nunca vi.
+  #
+  # Classe, e não `data-test`, porque a Upwork não pôs um. Aceito aqui porque a
+  # alternativa é não detectar: um falso POSITIVO manda enviar à mão uma
+  # proposta que daria para automatizar (custo: seu tempo); um falso NEGATIVO
+  # envia uma proposta com pergunta em branco (custo: 9 connects e a impressão).
+  # O detector erra para o lado barato.
+  questions_container:
+    - ".fe-proposal-job-questions"
+    - ".questions-area"
+  questions_input: "input, textarea, select"
+
+  # O botão de enviar. Sem `data-test`: só o texto "Send for N Connects", que é
+  # também de onde sai o custo REAL desta proposta.
+  submit:
+    - "button:has-text('Send for')"
+    - "footer button.air3-btn-primary"
+    - ".fe-apply-footer-controls button.air3-btn-primary"
+  # Aspas SIMPLES: em YAML as duplas processam escape, e `\s` viraria erro de
+  # sintaxe no arquivo inteiro. Aqui a regex passa literal para o Python.
+  submit_connects_pattern: 'send for\s+(\d+)\s+connect'
+
+  # ---------------------------------------------------------------------
+  # PROFILE HIGHLIGHTS — os portfolios anexados a proposta.
+  #
+  # ⚠️ PARCIAL, e o limite e honesto: o que esta capturado em
+  # `upwork_apply.html` e a SECAO, com dois cartoes ("Add a portfolio project"
+  # e "You don't have any certificates."). O seletor de projetos em si abre num
+  # modal que NAO existe no DOM antes do clique -- `role="dialog"` aparece zero
+  # vezes no arquivo inteiro.
+  #
+  # Por isso o app abre o seletor e para ali. Escrever os seletores do modal de
+  # memoria seria repetir o erro que ja custou dois dias neste projeto: o parser
+  # da listagem foi escrito contra a pagina errada e devolvia HTTP 200 com zero
+  # projetos, sem erro nenhum.
+  #
+  # `active` no cartao significa que ha o que escolher; `inactive` significa que
+  # a conta nao tem nada daquele tipo (foi o caso dos certificados na captura).
+  highlights_container:
+    - "[data-test='highlights-selector']"
+    - ".highlights-selector"
+  highlights_portfolio_card:
+    - "[data-test='highlights-selector'] [data-test='portfolio']"
+    - ".highlights-selector [data-test='portfolio']"
+  highlights_active_class: "active"
+
+  # O MODAL "Add profile highlights", capturado em `upwork_portfolios.html`
+  # (08/09/2026). Abas: "Upwork jobs", "Portfolio" (a que interessa) e
+  # "Certificates".
+  #
+  # ⚠️ O botao de CONFIRMAR do rodape tem o MESMO `data-ev-label` dos botoes de
+  # cada item (`profile_highlights_editor_btn_add`). So o escopo os distingue:
+  # item = `.item-add`, confirmar = dentro de `.air3-modal-footer`. Casar por
+  # `data-ev-label` solto clicaria em confirmar achando que estava escolhendo um
+  # projeto -- e sairia do modal sem ter escolhido nada.
+  highlights_modal:
+    - "[role='dialog'].air3-modal-highlights-editor"
+    - "[role='dialog']"
+  highlights_tab_portfolio:
+    - "button[data-ev-tab='portfolio']"
+    - "button[aria-controls='portfolio']"
+  highlights_panel:
+    - "#portfolio[role='tabpanel']"
+    - "[role='tabpanel'][id='portfolio']"
+  # O TITULO de cada projeto. E tambem o `external_ref`: a Upwork nao expoe id
+  # estavel por projeto no modal, e o titulo e o que voce ve na tela -- melhor
+  # que o indice posicional que a Workana usa, que muda quando voce reordena.
+  highlights_item_title: "h5"
+  # DOIS por item (um mobile, um desktop), entao parear por indice com os
+  # titulos daria o botao errado. O adapter sobe do titulo ate o ancestral que
+  # contem um botao, o que isola cada item -- medido: 6 titulos, 12 botoes,
+  # 1 botao por ancestral.
+  highlights_item_button: ".item-add"
+  highlights_item_ancestor: "xpath=ancestor::div[.//button[contains(@class,'item-add')]][1]"
+  highlights_confirm:
+    - ".air3-modal-footer button.air3-btn-primary"
+    - ".air3-modal-footer button:has-text('Add to highlights')"
+  highlights_close:
+    - "[role='dialog'] button.air3-modal-close"
+  # "Please select up to four highlights" -- limite da propria Upwork.
+  highlights_max: 4
+
+  # ---------------------------------------------------------------------
+  # A CONFIRMACAO de projetos por preco fechado.
+  #
+  # Depois de "Send for N Connects", a Upwork interpoe um modal:
+  # "3 things you need to know" (programa de disputa, liberacao de fundos,
+  # mediacao). Tem um CHECKBOX obrigatorio -- "Yes, I understand." -- e o botao
+  # "Continue to submit" nasce `disabled` ate ele ser marcado.
+  #
+  # ORIGEM: `upwork_send_proposal_confirmation.html`, capturado em 09/09/2026.
+  #
+  # Sem tratar isto, o envio ficava preso: o modal cobre o formulario, o botao
+  # "Send for N Connects" CONTINUA no DOM (conferido: 1 ocorrencia na captura),
+  # a URL nao muda -- entao `_saiu_do_formulario` devolvia False e o app dizia
+  # "o formulario continuou na tela". Falhava seguro, mas nunca enviava.
+  #
+  # So aparece em FIXED-PRICE. Por hora nao ha modal, e por isso o adapter o
+  # trata como opcional: esperar por ele numa vaga por hora travaria o envio.
+  confirm_dialog:
+    - ".fe-proposal-fixed-price-confirmation-dialog [role='dialog']"
+    - ".fe-proposal-fixed-price-confirmation-dialog"
+  # O <input> e `sr-only` (invisivel); quem recebe o clique e o <label>, como
+  # uma pessoa tambem faria. Mesmo caso do modo de pagamento.
+  confirm_checkbox:
+    - "label[data-test='understand-and-agree']"
+  confirm_checkbox_input: "input[type='checkbox'][value='agree']"
+  confirm_continue:
+    - "button[data-ev-label='fixed_price_confirmation_continue']"
+    - ".fe-proposal-fixed-price-confirmation-dialog button.air3-btn-primary"
+
+  # ---------------------------------------------------------------------
+  # SCHEDULE A RATE INCREASE (SRI) -- so nas vagas POR HORA.
+  #
+  # "Propose an optional rate increase. If approved by your client, your rate
+  # will increase automatically over the contract's lifetime. This term can't
+  # be changed once you accept an offer."
+  #
+  # OPCIONAL, e o default do app e NAO ENCOSTAR: e um compromisso que nao se
+  # desfaz depois de aceitar a oferta, e essa e a mesma classe de decisao que o
+  # valor -- sua, nao do app.
+  #
+  # Dois dropdowns Vue, ancorados pelo `aria-label` do contêiner: eles nao tem
+  # id nem `data-test` proprios, e ambos sao `[data-test="dropdown-toggle"]`.
+  # Parear por posicao funcionaria hoje e quebraria em silencio no dia em que a
+  # Upwork trocasse a ordem -- a frequencia iria no campo do percentual.
+  #
+  # ORIGEM: `upwork_schedule_a_rate_increase.html`, capturado em 09/09/2026.
+  sri_container:
+    - "[data-test='sri-input']"
+  sri_frequency_toggle:
+    - "[aria-label='How often do you want a rate increase?'] [data-test='dropdown-toggle']"
+  sri_percent_toggle:
+    - "[aria-label='How much of an increase do you want?'] [data-test='dropdown-toggle']"
+
+  # O rotulo da opcao "sem aumento programado", no dropdown de frequencia.
+  #
+  # Por TEXTO e em lista, pelo mesmo motivo de `insufficient_connects_texts`: as
+  # opcoes deste dropdown sao um componente Vue e NAO existem no DOM antes de
+  # alguem abrir, entao nenhuma captura as revela e um seletor escrito de
+  # memoria seria chute. O app abre o dropdown, le os rotulos de verdade e
+  # escolhe o que casar com um destes.
+  #
+  # Varios candidatos porque o rotulo exato nao foi visto: se nenhum casar, o
+  # app AVISA com a lista real que encontrou -- que e o que conserta esta lista
+  # numa rodada so, em vez de adivinhar de novo.
+  sri_never_texts:
+    - "never"
+    - "no increase"
+    - "no rate increase"
+    - "don't schedule"
+    - "do not schedule"
+
+  # ---------------------------------------------------------------------
+  # "BUY CONNECTS" -- o modal que aparece quando o saldo nao cobre a vaga.
+  #
+  # A Upwork RECUSA abrir o formulario nesse caso, e mostra um modal de compra
+  # no lugar. Sem detectar isto, o app espera 25s por um formulario que nunca
+  # vem e depois reporta "o formulario nao renderizou" -- que manda procurar um
+  # seletor quebrado quando o problema e saldo.
+  #
+  # Por TEXTO, e nao por seletor: nao ha captura deste modal, e inventar um
+  # seletor de memoria e o erro que este projeto ja pagou caro. O texto e o
+  # rotulo do proprio botao, e um detector que ERRA PARA O LADO DE RECUSAR e
+  # seguro aqui: o pior caso e mandar fazer a mao uma operacao que daria certo.
+  insufficient_connects_texts:
+    - "buy connects"
+    - "you need more connects"
+    - "not enough connects"
+    - "get more connects"
+
+# ---------------------------------------------------------------------------
+# O PERFIL -- de onde os portfolios sao lidos.
+#
+# ORIGEM: `upwork_perfil_portfolio.html`, capturado em 09/09/2026.
+#
+# Por que aqui e nao no formulario de proposta: a Upwork recusa abrir o
+# formulario quando o saldo nao cobre a vaga (modal "Buy Connects"), entao ler
+# portfolios de la dependia de ter connects para uma operacao que nao gasta
+# nenhum. No perfil nao ha essa amarra -- e e onde os portfolios de fato moram.
+#
+# ⚠️ PAGINADO: a prateleira mostra TRES por vez ("Current page 1 of 2"). Ler so
+# a primeira pagina devolveria metade da lista, e a metade que falta some sem
+# erro nenhum -- o adapter pagina ate nao aparecer titulo novo.
+profile:
+  portfolio_item:
+    - ".portfolio-v2-shelf-thumbnail"
+  # O titulo e o texto do ultimo <a> do cartao; o primeiro e a miniatura.
+  portfolio_title: "a"
+  next_page:
+    - "[data-test='next-page']"
+    - "[data-ev-label='pagination_next_page']"
+  # Teto de cliques. Seis portfolios em paginas de tres dao duas paginas; dez e
+  # folga de sobra, e existe para um "next" que nunca desabilite nao virar um
+  # laco infinito.
+  max_pages: 10

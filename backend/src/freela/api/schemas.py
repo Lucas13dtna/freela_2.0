@@ -29,6 +29,9 @@ class LeadOut(BaseModel):
     budget_raw: str
     budget_min: float | None
     budget_max: float | None
+    #: Moeda do orçamento E do `suggested_bid`. Sem ela o Flutter não tem como
+    #: saber se "1200" é R$ ou US$, e escreveria o símbolo errado.
+    currency: str = "BRL"
 
     bids_count: int | None
     posted_at: datetime | None
@@ -57,6 +60,8 @@ class LeadOut(BaseModel):
     bid_needs_review: bool
     bid_review_reason: str | None
     budget_hourly: bool
+    #: True quando `suggested_bid` é um valor POR HORA, não o preço do projeto.
+    bid_is_hourly: bool = False
 
     #: A mensagem já renderizada (template + nome do cliente + serviço). O
     #: diálogo de enfileirar pré-preenche isto, EDITÁVEL — você vê e ajusta as
@@ -66,6 +71,9 @@ class LeadOut(BaseModel):
     status: LeadStatus
     auto_rejected_reason: str | None
     first_seen_at: datetime
+    #: Apareceu na varredura mais recente. A tela o destaca e o põe no topo até
+    #: a próxima varredura, que limpa a marca.
+    is_new_batch: bool = False
 
 
 class SearchRequest(BaseModel):
@@ -88,9 +96,19 @@ class SearchResponse(BaseModel):
 class PortfolioOut(BaseModel):
     id: int
     label: str
-    #: O índice que a Workana usa no DOM (div id="portfolio-N").
+    #: Como a plataforma identifica esta peça. Na Workana é o índice do DOM
+    #: (`div id="portfolio-N"`); na Upwork é o TÍTULO, porque o modal de
+    #: highlights não expõe id estável — e o título é melhor de qualquer forma,
+    #: já que não muda quando o perfil é reordenado.
     external_ref: str
     tags: list[str]
+    #: A que plataforma esta peça pertence.
+    #:
+    #: Sem isto, o seletor do diálogo mostraria as duas listas misturadas, e
+    #: escolher uma peça da Workana numa proposta da Upwork mandaria uma
+    #: referência que não existe lá — o adapter procuraria por um título
+    #: inexistente e a proposta sairia sem portfólio nenhum, em silêncio.
+    platform: str = "workana"
 
 
 class AttachmentOut(BaseModel):
@@ -152,6 +170,18 @@ class EnqueueRequest(BaseModel):
     #: Nomes dos arquivos de anexo a entregar. Você escolhe.
     attachment_names: list[str] = []
 
+    # --- Campos do formulário da Upwork ---
+    #
+    # Defaults seguros: um cliente que não os conheça manda uma proposta
+    # idêntica à de antes. "project" e não "milestone" porque o formulário da
+    # Upwork abre em marcos, e o default do app não pode ser o default do site.
+    payment_mode: str = "project"
+    project_duration: str = ""
+    boost_connects: int = 0
+    #: "Schedule a rate increase", das vagas por hora. Vazio = não propor.
+    rate_increase_every: str = ""
+    rate_increase_percent: str = ""
+
 
 class QueueItemOut(BaseModel):
     id: int
@@ -161,6 +191,7 @@ class QueueItemOut(BaseModel):
 
     bid_amount: float
     message: str
+    currency: str = "BRL"
 
     status: ProposalStatus
     #: O erro REAL quando falha. O v1 dizia só "Proposal Failed.".
@@ -170,6 +201,14 @@ class QueueItemOut(BaseModel):
     sent_mode: SentMode
     score_at_send: int
     bids_at_send: int | None
+
+    #: Campos do formulário da Upwork. A tela só os mostra na plataforma que os
+    #: tem — os mesmos que ela esconde portfólios e anexos fora da Workana.
+    payment_mode: str = "project"
+    project_duration: str = ""
+    boost_connects: int = 0
+    rate_increase_every: str = ""
+    rate_increase_percent: str = ""
 
     queued_at: datetime
     sent_at: datetime | None
@@ -195,6 +234,7 @@ class SentProposalOut(BaseModel):
     bid_amount: float
     sent_at: datetime | None
     replied_at: datetime | None
+    currency: str = "BRL"
 
 
 class DecidedProposalOut(BaseModel):
@@ -212,6 +252,7 @@ class DecidedProposalOut(BaseModel):
     author: str
     bid_amount: float
     won_amount: float | None
+    currency: str = "BRL"
     sent_at: datetime | None
     replied_at: datetime | None
     outcome: str
@@ -229,6 +270,10 @@ class SentOut(BaseModel):
 
     proposals: list[SentProposalOut]
     funnel: "FunnelOut"
+    #: A economia das propostas onde elas CUSTAM. `None` nas plataformas em que
+    #: a candidatura é barata — mostrar "1 connect por proposta" para a Workana
+    #: seria dar ares de métrica a um número fixo.
+    connects: "ConnectsOut | None" = None
 
 
 class WonRequest(BaseModel):
@@ -236,6 +281,25 @@ class WonRequest(BaseModel):
     #: diferir do proposto — e é este que segue para a Metrics.
     budget: float | None = None
     deadline: datetime | None = None
+
+
+class UpdateQueuedRequest(BaseModel):
+    """Edição de uma proposta que ainda não saiu.
+
+    Todo campo é opcional: a UI manda só o que mudou, e `None` significa "não
+    mexa", não "apague". Sem isso, um diálogo que não carregou os anexos
+    limparia os anexos ao salvar o texto.
+    """
+
+    bid_amount: float | None = None
+    message: str | None = None
+    portfolio_refs: list[str] | None = None
+    attachment_names: list[str] | None = None
+    payment_mode: str | None = None
+    project_duration: str | None = None
+    boost_connects: int | None = None
+    rate_increase_every: str | None = None
+    rate_increase_percent: str | None = None
 
 
 class UpdateProposalRequest(BaseModel):
@@ -252,6 +316,24 @@ class OutboxStatusOut(BaseModel):
     pending: int
     configured: bool
     last_error: str | None = None
+
+
+class ConnectsOut(BaseModel):
+    """Quanto custa ganhar um contrato, em connects.
+
+    `connects_per_win` é `None` enquanto não houve vitória — zero seria a
+    mentira agradável ("não custa nada ganhar"), e é justamente o estado
+    inicial: connects gastos e nenhum contrato ainda.
+    """
+
+    platform: str
+    sent: int
+    won: int
+    connects: int
+    revenue: float
+    currency: str
+    connects_per_win: float | None = None
+    revenue_per_win: float | None = None
 
 
 class FunnelOut(BaseModel):
@@ -305,14 +387,34 @@ class SettingsPatch(BaseModel):
     values: dict
 
 
+class SourceHealthOut(BaseModel):
+    """O resultado de "esta plataforma consegue buscar agora?"."""
+
+    platform: str
+    #: A fonte ATIVA: "workana:scraping", "upwork:api".
+    source: str
+    ok: bool
+    detail: str = ""
+    #: "scraping" | "api" — a UI mostra por qual caminho a busca está indo.
+    mode: str = ""
+    uses_browser: bool = True
+    min_poll_seconds: int = 0
+
+
 class BrowserStatus(BaseModel):
     running: bool
     #: A janela fica num canto fora da tela. Substituiu `headless`, que era um
     #: interruptor de detecção disfarçado de conveniência — ver browser.py.
     offscreen: bool = False
     #: Disjuntor aberto: um desafio foi detectado e a automação está parada.
+    #: "existe ALGUM bloqueio" — mantido porque a barra de status sempre
+    #: perguntou isso, e continua sendo a pergunta certa para um indicador só.
     blocked: bool = False
     block_reason: str = ""
+    #: Os bloqueios ativos, plataforma -> motivo. A chave "*" é o global.
+    #: Existe porque com duas plataformas "automação bloqueada" sem o nome
+    #: manda o Lucas conferir as duas para descobrir qual caiu.
+    blocks: dict[str, str] = {}
     #: O Lucas está com o navegador na mão (login). A automação espera.
     manual_hold: bool = False
 
@@ -328,6 +430,10 @@ class StatusOut(BaseModel):
     max_per_day: int
 
     polling_enabled: bool
+    #: Quais pollers estão de fato rodando agora. `polling_enabled` diz o que
+    #: você PEDIU; isto diz o que está acontecendo — e os dois divergem quando
+    #: um poller morre ou uma plataforma está bloqueada.
+    polling_running: dict[str, bool] = {}
     ai_enabled: bool
     ai_cost_this_month_usd: float
 

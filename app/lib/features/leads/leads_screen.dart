@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api.dart';
 import '../../core/providers.dart';
+import 'platform_tabs.dart';
 import '../../core/theme.dart';
 import 'enqueue_dialog.dart';
 import 'lead_card.dart';
@@ -29,10 +30,21 @@ class LeadsScreen extends ConsumerWidget {
         item.leadId: item.status,
     };
 
+    final aba = ref.watch(platformTabProvider);
+    // A contagem sai da lista COMPLETA, antes de qualquer filtro: o numero na
+    // aba responde "tem lead ali?", nao "tem lead ali que passa nos filtros que
+    // eu escolhi aqui" — que seria uma pergunta sobre a outra aba.
+    final porPlataforma = <String, int>{};
+    for (final l in ref.watch(leadsProvider).value ?? const []) {
+      porPlataforma[l.platform] = (porPlataforma[l.platform] ?? 0) + 1;
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _Toolbar(minScore: minScore),
+        PlatformTabs(contagem: porPlataforma),
+        const SizedBox(height: 12),
+        _Toolbar(minScore: minScore, platform: aba),
         const SizedBox(height: 10),
         _FiltroDeClasse(selecionadas: tiers),
         const SizedBox(height: 12),
@@ -45,11 +57,14 @@ class LeadsScreen extends ConsumerWidget {
             data: (all) {
               // Filtros aplicados AQUI, na tela — instantâneo, sem re-buscar
               // no backend (era o que fazia o slider piscar).
-              final list = all
+              final daPlataforma = all.where((l) => l.platform == aba);
+              final list = daPlataforma
                   .where((l) => l.score >= minScore)
                   .where((l) => tiers.isEmpty || tiers.contains(l.workTier))
                   .toList();
-              if (all.isEmpty) return const _Empty();
+              // "Vazio" agora e por ABA: ter 40 leads da Workana nao significa
+              // que a aba da Upwork tem o que mostrar.
+              if (daPlataforma.isEmpty) return _Empty(platform: aba);
               if (list.isEmpty) {
                 return _NadaNoFiltro(minScore: minScore, tiers: tiers);
               }
@@ -82,7 +97,8 @@ class LeadsScreen extends ConsumerWidget {
 
 class _Toolbar extends ConsumerWidget {
   final int minScore;
-  const _Toolbar({required this.minScore});
+  final String platform;
+  const _Toolbar({required this.minScore, required this.platform});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -99,7 +115,8 @@ class _Toolbar extends ConsumerWidget {
         FilledButton.icon(
           onPressed: busy
               ? null
-              : () => ref.read(leadsProvider.notifier).search(),
+              : () =>
+                    ref.read(leadsProvider.notifier).search(platform: platform),
           icon: busy
               ? const SizedBox(
                   width: 16,
@@ -110,7 +127,9 @@ class _Toolbar extends ConsumerWidget {
                   ),
                 )
               : const Icon(Icons.refresh, size: 18),
-          label: Text(busy ? 'Buscando...' : 'Buscar na Workana'),
+          label: Text(
+            busy ? 'Buscando...' : 'Buscar na ${platformInfo(platform).label}',
+          ),
         ),
         Row(
           mainAxisSize: MainAxisSize.min,
@@ -231,7 +250,11 @@ class _LoginExpiredState extends ConsumerState<_LoginExpired> {
                         ? null
                         : () async {
                             setState(() => _abrindo = true);
-                            await ref.read(apiProvider).openLogin();
+                            // A plataforma da ABA: e nela que a busca acabou
+                            // de falhar por falta de login.
+                            await ref
+                                .read(apiProvider)
+                                .openLogin(platform: ref.read(platformTabProvider));
                             ref.invalidate(statusProvider);
                             if (mounted) setState(() => _abrindo = false);
                           },
@@ -319,10 +342,7 @@ class _FiltroDeClasse extends ConsumerWidget {
             visualDensity: VisualDensity.compact,
           ),
         if (selecionadas.isNotEmpty)
-          TextButton(
-            onPressed: filtro.clear,
-            child: const Text('Limpar'),
-          ),
+          TextButton(onPressed: filtro.clear, child: const Text('Limpar')),
       ],
     );
   }
@@ -373,26 +393,36 @@ class _NadaNoFiltro extends StatelessWidget {
 }
 
 class _Empty extends StatelessWidget {
-  const _Empty();
+  const _Empty({required this.platform});
+
+  final String platform;
+
   @override
-  Widget build(BuildContext context) => const Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.inbox_outlined, size: 48, color: AppColors.textMuted),
-        SizedBox(height: 12),
-        Text(
-          'Nenhum lead por aqui.',
-          style: TextStyle(fontSize: 16, color: AppColors.textMuted),
-        ),
-        SizedBox(height: 4),
-        Text(
-          'Clique em "Buscar na Workana" para procurar projetos.',
-          style: TextStyle(color: AppColors.textMuted),
-        ),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final nome = platformInfo(platform).label;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.inbox_outlined,
+            size: 48,
+            color: AppColors.textMuted,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Nenhum lead da $nome por aqui.',
+            style: const TextStyle(fontSize: 16, color: AppColors.textMuted),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Clique em "Buscar na $nome" para procurar projetos.',
+            style: const TextStyle(color: AppColors.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// O v1 mostrava "Fail to Update Projects" e pronto. Aqui o erro diz o que houve.

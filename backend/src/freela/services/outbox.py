@@ -20,6 +20,7 @@ from sqlmodel import Session, select
 from freela.db.models import DealSource, Lead, OutboxEvent, Proposal
 from freela.db.session import get_setting
 from freela.services.naming import client_display_name
+from freela.services.strategy import platform_of
 
 log = logging.getLogger("freela.outbox")
 
@@ -30,16 +31,35 @@ _DEFINITIVOS = {400, 401, 403, 404, 422}
 
 
 def build_deal_payload(session: Session, proposal: Proposal) -> dict:
-    """Monta o payload de contrato fechado a partir da proposta ganha."""
+    """Monta o payload de contrato fechado a partir da proposta ganha.
+
+    A plataforma sai do LEAD, não de uma constante. Era `"workana"` literal em
+    três lugares, o que estava certo enquanto havia uma plataforma só e viraria
+    mentira silenciosa com duas: um contrato fechado na Upwork chegaria à
+    MoveSet Metrics carimbado como Workana, e a comissão sairia errada.
+
+    Para todo contrato da Workana o payload sai **byte a byte igual** ao de
+    antes — é o que garante que nenhum dos contratos já entregues reingira.
+    """
     lead = session.get(Lead, proposal.lead_id)
     quando = proposal.won_at or datetime.now()
+
+    plataforma = ""
+    if lead is not None:
+        plataforma = platform_of(session, lead)
+    # O default é Workana porque todo lead que já existe é dela — e porque a FK
+    # pode não resolver (lead apagado). Chutar a plataforma nova aqui carimbaria
+    # errado justamente o histórico.
+    plataforma = plataforma or DealSource.WORKANA.value
 
     payload: dict = {
         "source_app": "freela_copilot",
         "external_id": f"proposal:{proposal.id}",
         "title": lead.title if lead else "Contrato",
         "amount": proposal.won_amount or proposal.bid_amount,
-        "source": DealSource.WORKANA.value,
+        "source": plataforma,
+        # A moeda do valor. Sem ela, a Metrics somaria dólar com real.
+        "currency": proposal.currency or "BRL",
         "status": "hired",
         "dates": {"hired_at": quando.isoformat()},
         # Bagagem que a Metrics guarda sem precisar de coluna própria. É o que
@@ -60,8 +80,8 @@ def build_deal_payload(session: Session, proposal: Proposal) -> dict:
             "name": client_display_name(lead.author),
             # A chave de dedup usa o nome CRU: normalizar aqui faria um reenvio
             # depois de a Workana mudar a caixa parecer outro cliente.
-            "external_client_id": f"workana:{lead.author}",
-            "origin_platform": "workana",
+            "external_client_id": f"{plataforma}:{lead.author}",
+            "origin_platform": plataforma,
         }
     if lead and lead.description:
         payload["briefing"] = lead.description

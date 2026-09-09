@@ -51,6 +51,8 @@ async def lifespan(app: FastAPI):
 
     from freela.db.session import get_engine
     from freela.services.followup import sweep_auto_lost
+    from freela.services.poller import supervisor
+    from freela.services.leads import rescore_all
     from freela.services.queue import recover_orphaned_sends
 
     with Session(get_engine()) as session:
@@ -65,7 +67,38 @@ async def lifespan(app: FastAPI):
         if perdidas:
             log.info("%d proposta(s) marcada(s) como perdida por tempo", perdidas)
 
+        # REPONTUA tudo. O score é dado DERIVADO, não um fato gravado.
+        #
+        # Ele depende de coisas que mudam sem ninguém tocar num lead: o frescor
+        # decai com as horas, e os ajustes de pontuação podem ter mudado desde a
+        # última busca — inclusive por uma MIGRAÇÃO que acabou de rodar duas
+        # linhas acima, em `init_db`.
+        #
+        # Foi exatamente esse o sintoma em 09/09/2026: a penalidade de
+        # concorrência da Upwork foi semeada, os ajustes estavam certos no
+        # banco, e a tela continuava mostrando projetos com 50 propostas no topo
+        # — porque os scores eram os de antes. "Mudei o ajuste e nada aconteceu"
+        # é o modo de falha que este app documenta ter pago caro mais de uma vez.
+        #
+        # Barato: é computação pura sobre os leads visíveis, sem rede. O poller
+        # já repontua tudo a cada ciclo, então isto não é um comportamento novo
+        # — só deixa de depender de um ciclo acontecer.
+        try:
+            repontuados = rescore_all(session)
+            if repontuados:
+                log.info("%d lead(s) repontuado(s) na abertura", repontuados)
+        except Exception:
+            log.exception("falha ao repontuar na abertura")
+
+        # Liga os pollers habilitados nos Ajustes. Dirigido pelo SETTING e não
+        # por rota, para não criar um segundo interruptor que possa divergir.
+        supervisor.reconcile(session)
+
     yield
+    # Os pollers ANTES do navegador: um ciclo acordando com o Chrome já fechado
+    # falharia no meio de uma varredura, e o log terminaria com um erro que não
+    # aconteceu de verdade.
+    await supervisor.stop_all()
     # O navegador é caro de largar aberto: fecha explicitamente. O v1 dependia
     # de um sys.exit() numa worker thread, o que nem sempre matava o Chrome.
     await browser.stop()
@@ -120,11 +153,16 @@ async def _challenge(request: Request, exc: ChallengeDetected) -> JSONResponse:
     """Um desafio ABRE O DISJUNTOR — não é só um erro de requisição.
 
     O tratamento vive aqui, e não em cada rota, porque a regra é do app inteiro:
-    detectou desafio em qualquer lugar, para tudo em todo lugar. A automação só
-    volta quando o Lucas disser que resolveu.
+    detectou desafio numa plataforma, para tudo NAQUELA plataforma. A automação
+    dela só volta quando o Lucas disser que resolveu.
+
+    O bloqueio é por plataforma, e não global, desde que passaram a existir
+    duas: a Upwork interpõe desafio muito mais que a Workana, e um captcha lá
+    pararia a fila da Workana junto — sem que nada na Workana tivesse
+    acontecido.
     """
     evidencia = await browser.screenshot_evidence("rota")
-    browser.block(f"desafio da {exc.platform} ({exc.evidence})")
+    browser.block(f"desafio da {exc.platform} ({exc.evidence})", platform=exc.key)
     await bus.log(f"BLOQUEIO: {exc}", level="error")
     await bus.status_changed()
     return JSONResponse(
@@ -133,6 +171,7 @@ async def _challenge(request: Request, exc: ChallengeDetected) -> JSONResponse:
             "detail": {
                 "error": "challenge",
                 "platform": exc.platform,
+                "platform_key": exc.key,
                 "evidence": exc.evidence,
                 "url": exc.url,
                 "screenshot": evidencia,
@@ -191,7 +230,16 @@ async def shutdown() -> dict[str, object]:
     `workana_session` intacto no disco.
 
     Com o navegador já fechado aqui, matar o Python depois é inofensivo.
+
+    Os POLLERS param ANTES do navegador, e a ordem não é detalhe: entre este
+    shutdown e o `Process.kill()` do Flutter existe uma janela de segundos, e um
+    poller que acordasse nela subiria o Chrome de novo. O resultado seria
+    exatamente o órfão que o parágrafo acima descreve — segurando o lock do
+    perfil, com o Python já morto e ninguém para fechá-lo.
     """
+    from freela.services.poller import supervisor
+
+    await supervisor.stop_all()
     await browser.stop()
     log.info("navegador fechado a pedido do app; seguro matar o processo agora")
     return {"ok": True}

@@ -14,6 +14,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from freela.db.models import Lead, LeadStatus, Platform, ProposalStatus, SentMode
+from freela.db.session import get_setting, set_setting
 from freela.services import queue as q
 
 
@@ -295,3 +296,124 @@ class TestJaEnvieiAMao:
 
     def test_proposta_inexistente(self, session):
         assert q.mark_sent_manually(session, 9999) is None
+
+
+class TestEditarORascunho:
+    """Ajustar uma proposta que ainda não saiu.
+
+    Herdado de `test_veto.py`, que morreu com o preparo automático. Os testes
+    ficaram: a fila escoa devagar de propósito, e uma proposta enfileirada de
+    manhã pode sair à tarde — sem poder editá-la, uma frase ruim custa cancelar
+    e refazer o valor, os portfólios e os anexos por causa de uma linha.
+    """
+
+    def test_edita_texto_e_valor(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="antes")
+        depois = q.update_draft(session, p.id, bid_amount=1200.0, message="outro texto")
+        assert depois.bid_amount == 1200.0
+        assert depois.message == "outro texto"
+
+    def test_edita_entregaveis(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="oi")
+        depois = q.update_draft(
+            session, p.id, portfolio_refs=["3"], attachment_names=["reel.mp4"]
+        )
+        assert depois.portfolio_refs == ["3"]
+        assert depois.attachment_names == ["reel.mp4"]
+
+    def test_campo_ausente_nao_apaga(self, session, lead):
+        """`None` é "não mexa", não "apague".
+
+        Sem isto, um diálogo que não carregou os anexos os limparia ao salvar
+        só o texto.
+        """
+        p = q.enqueue(
+            session,
+            lead.id,
+            bid_amount=500.0,
+            message="original",
+            portfolio_refs=["1"],
+            attachment_names=["a.mp4"],
+        )
+        depois = q.update_draft(session, p.id, message="novo")
+        assert depois.portfolio_refs == ["1"]
+        assert depois.attachment_names == ["a.mp4"]
+        assert depois.bid_amount == 500.0
+
+    def test_nao_muda_o_status(self, session, lead):
+        """Editar e enviar são operações diferentes: salvar não adianta a fila."""
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="antes")
+        assert q.update_draft(session, p.id, bid_amount=900.0).status == (
+            ProposalStatus.QUEUED
+        )
+
+    def test_nao_duplica(self, session, lead):
+        """Editar altera a proposta que existe — não cria uma segunda."""
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="antes")
+        depois = q.update_draft(session, p.id, message="depois")
+        assert depois.id == p.id
+        assert len(q.queued(session)) == 1
+
+    def test_recusa_valor_negativo(self, session, lead):
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="oi")
+        with pytest.raises(ValueError):
+            q.update_draft(session, p.id, bid_amount=-1.0)
+
+    def test_nao_edita_proposta_enviada(self, session, lead):
+        """O texto que o cliente recebeu é um FATO. Reescrevê-lo aqui faria o
+        histórico mentir sobre o que foi enviado."""
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="o que ele leu")
+        p.status = ProposalStatus.SENT
+        session.add(p)
+        session.commit()
+        assert q.update_draft(session, p.id, message="reescrito") is None
+
+    def test_nao_edita_a_que_esta_saindo(self, session, lead):
+        """Em SENDING o navegador já está preenchendo o formulário."""
+        p = q.enqueue(session, lead.id, bid_amount=500.0, message="oi")
+        p.status = ProposalStatus.SENDING
+        session.add(p)
+        session.commit()
+        assert q.update_draft(session, p.id, message="tarde demais") is None
+
+
+class TestOpcoesAprendidasDoSite:
+    """As listas dos dropdowns da Upwork, lidas do próprio site.
+
+    Elas vivem em componentes Vue e não existem no DOM antes de alguém abrir o
+    dropdown: nenhuma fixture as captura, e uma lista escrita de memória
+    deixaria o campo em branco no formulário sem dizer por quê.
+
+    O escritor mora aqui, e não na rota de conferência onde nasceu, porque os
+    DOIS caminhos passam pelo formulário — quem escoa a fila sem nunca clicar
+    em "Conferir no site" tinha os dropdowns vazios para sempre.
+    """
+
+    def test_grava_o_que_o_site_disse(self, session):
+        mudou = q.gravar_opcoes_aprendidas(
+            session, {"upwork_duration_options": ["Less than 1 month", "1 to 3 months"]}
+        )
+        assert mudou == ["upwork_duration_options"]
+        assert get_setting(session, "upwork_duration_options") == [
+            "Less than 1 month",
+            "1 to 3 months",
+        ]
+
+    def test_lista_vazia_NAO_apaga_a_que_existe(self, session):
+        """Ler nada é falha de leitura — o dropdown não abriu, a Upwork mudou o
+        seletor —, e não "a Upwork ficou sem opções". Apagar aqui trocaria um
+        campo desatualizado por um campo vazio, que é estritamente pior: o
+        desatualizado ainda deixa você enviar."""
+        set_setting(session, "upwork_duration_options", ["1 to 3 months"])
+        session.commit()
+
+        assert q.gravar_opcoes_aprendidas(session, {"upwork_duration_options": []}) == []
+        assert get_setting(session, "upwork_duration_options") == ["1 to 3 months"]
+
+    def test_a_mesma_lista_de_novo_nao_conta_como_mudanca(self, session):
+        opcoes = {"upwork_duration_options": ["1 to 3 months"]}
+        q.gravar_opcoes_aprendidas(session, opcoes)
+        assert q.gravar_opcoes_aprendidas(session, opcoes) == []
+
+    def test_nada_aprendido_e_inofensivo(self, session):
+        assert q.gravar_opcoes_aprendidas(session, {}) == []

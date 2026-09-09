@@ -111,11 +111,19 @@ class _FilaBadge extends StatelessWidget {
     required this.child,
   });
 
+  /// A precedencia e por URGENCIA, nao por quantidade: uma falha pede conserto;
+  /// a fila comum nao pede nada — ela ja foi aprovada e esta so esperando a vez.
   @override
-  Widget build(BuildContext context) => Badge(
-    isLabelVisible: pendentes > 0 || falhas > 0,
-    backgroundColor: falhas > 0 ? AppColors.danger : AppColors.primary,
-    label: Text('${falhas > 0 ? falhas : pendentes}'),
-    child: child,
-  );
+  Widget build(BuildContext context) {
+    final (numero, cor) = falhas > 0
+        ? (falhas, AppColors.danger)
+        : (pendentes, AppColors.primary);
+
+    return Badge(
+      isLabelVisible: numero > 0,
+      backgroundColor: cor,
+      label: Text('$numero'),
+      child: child,
+    );
+  }
 }

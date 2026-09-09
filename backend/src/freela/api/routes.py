@@ -21,6 +21,7 @@ from freela.api.schemas import (
     DecidedProposalOut,
     FunnelOut,
     LeadOut,
+    ConnectsOut,
     OutboxStatusOut,
     SentOut,
     SentProposalOut,
@@ -30,6 +31,7 @@ from freela.api.schemas import (
     SearchRequest,
     SearchResponse,
     SettingsOut,
+    SourceHealthOut,
     SettingsPatch,
     StatusOut,
     TemplateOut,
@@ -37,15 +39,34 @@ from freela.api.schemas import (
     UpdateAttachmentRequest,
     UpdatePortfolioRequest,
     UpdateProposalRequest,
+    UpdateQueuedRequest,
     UpdateTemplateRequest,
     WonRequest,
 )
 from freela.browser import BrowserBlocked, ManualHold, browser
-from freela.db.models import AiUsage, Lead, OutboxEvent, Platform, PortfolioItem, Proposal
-from freela.db.session import get_session, get_setting, platform_by_name, set_setting
+from freela.db.models import (
+    AiUsage,
+    Lead,
+    OutboxEvent,
+    Platform,
+    PortfolioItem,
+    Proposal,
+)
+from freela.db.session import (
+    get_platform_setting,
+    get_session,
+    get_setting,
+    platform_by_name,
+    set_setting,
+)
 from freela.platforms import selectors
-from freela.platforms.base import ChallengeDetected, NotLoggedIn, SearchFilters
-from freela.services import ai, analytics, followup, outbox
+from freela.platforms.base import (
+    ChallengeDetected,
+    NotLoggedIn,
+    ProposalDraft,
+    SearchFilters,
+)
+from freela.services import ai, analytics, followup, outbox, poller
 from freela.services import leads as leads_service
 from freela.services import queue as queue_service
 from freela.services import strategy
@@ -75,6 +96,7 @@ def _to_out(session: Session, lead: Lead) -> LeadOut:
         budget_raw=lead.budget_raw,
         budget_min=lead.budget_min,
         budget_max=lead.budget_max,
+        currency=lead.currency or (platform.currency if platform else "BRL"),
         bids_count=lead.bids_count,
         posted_at=lead.posted_at,
         skills=lead.skills,
@@ -92,10 +114,12 @@ def _to_out(session: Session, lead: Lead) -> LeadOut:
         bid_needs_review=bid.needs_review,
         bid_review_reason=bid.review_reason,
         budget_hourly=lead.budget_hourly,
+        bid_is_hourly=bid.is_hourly,
         default_message=render_message(session, lead, work_class),
         status=lead.status,
         auto_rejected_reason=lead.auto_rejected_reason,
         first_seen_at=lead.first_seen_at,
+        is_new_batch=lead.is_new_batch,
     )
 
 
@@ -114,7 +138,17 @@ async def search_leads(req: SearchRequest, session: Session = Depends(get_sessio
     if not browser.is_running:
         await browser.start(offscreen=bool(get_setting(session, "browser_offscreen")))
 
-    paginas = req.pages or int(get_setting(session, "search_pages") or 1)
+    # Por PLATAFORMA, e limitado pelo que a fonte tolera. O ajuste global vale
+    # 3 (o da Workana); herdá-lo na Upwork abria três abas em paralelo contra a
+    # Cloudflare e derrubava a busca inteira.
+    paginas = req.pages or int(
+        get_platform_setting(session, req.platform, "search_pages") or 1
+    )
+    try:
+        teto = int(getattr(leads_service.get_source(req.platform), "max_search_pages", 1))
+        paginas = max(1, min(paginas, teto))
+    except LookupError:
+        pass
 
     try:
         found, new = await leads_service.search_and_store(
@@ -166,6 +200,9 @@ def read_sent(session: Session = Depends(get_session)):
     followup.sweep_auto_lost(session)
 
     f = analytics.funnel(session)
+    # Só a Upwork: é a única plataforma onde a proposta custa. Na Workana
+    # `connects_spent` é 1 fixo, e uma "métrica" sobre um número fixo é ruído.
+    eco = analytics.connects_economics(session, "upwork")
     return SentOut(
         proposals=[SentProposalOut(**vars(x)) for x in followup.sent_awaiting_outcome(session)],
         # O funil vem junto: é métrica da máquina de propostas, e sem o
@@ -176,6 +213,22 @@ def read_sent(session: Session = Depends(get_session)):
             reply_rate=round(f.reply_rate, 1), win_rate=round(f.win_rate, 1),
             win_rate_decided=round(f.win_rate_decided, 1),
         ),
+        connects=ConnectsOut(
+            platform=eco.platform,
+            sent=eco.sent,
+            won=eco.won,
+            connects=eco.connects,
+            revenue=round(eco.revenue, 2),
+            currency=eco.currency,
+            connects_per_win=(
+                round(eco.connects_per_win, 1) if eco.connects_per_win else None
+            ),
+            revenue_per_win=(
+                round(eco.revenue_per_win, 2) if eco.revenue_per_win else None
+            ),
+        )
+        if eco.sent
+        else None,
     )
 
 
@@ -323,7 +376,10 @@ async def analyze_lead(lead_id: int, session: Session = Depends(get_session)):
     # A IA precisa do briefing COMPLETO — o card traz só um trecho. Abre a
     # página do projeto e captura a descrição inteira antes de analisar.
     if await leads_service.ensure_full_description(session, lead):
-        leads_service.rescore(lead, strategy.build_score_config(session))
+        plat = session.get(Platform, lead.platform_id)
+        leads_service.rescore(
+            lead, strategy.build_score_config(session, plat.name if plat else None)
+        )
         session.add(lead)
         session.commit()
         session.refresh(lead)
@@ -374,6 +430,7 @@ def _queue_out(session: Session, p: Proposal) -> QueueItemOut:
         lead_title=lead.title if lead else "(lead removido)",
         lead_url=lead.url if lead else "",
         bid_amount=p.bid_amount,
+        currency=p.currency or "BRL",
         message=p.message,
         status=p.status,
         error=p.error,
@@ -381,6 +438,11 @@ def _queue_out(session: Session, p: Proposal) -> QueueItemOut:
         sent_mode=p.sent_mode,
         score_at_send=p.score_at_send,
         bids_at_send=p.bids_at_send,
+        payment_mode=p.payment_mode,
+        project_duration=p.project_duration,
+        boost_connects=p.boost_connects,
+        rate_increase_every=p.rate_increase_every,
+        rate_increase_percent=p.rate_increase_percent,
         queued_at=p.queued_at,
         sent_at=p.sent_at,
     )
@@ -401,48 +463,128 @@ def read_queue(session: Session = Depends(get_session)):
 def list_portfolios(session: Session = Depends(get_session)):
     """Seus portfólios (por link), para escolher quais entregar."""
     stmt = select(PortfolioItem).where(PortfolioItem.kind == "portfolio")
+    nomes = {p.id: p.name for p in session.exec(select(Platform)).all()}
     return [
         PortfolioOut(
             id=p.id,  # type: ignore[arg-type]
             label=p.label,
             external_ref=p.external_ref,
             tags=p.tags,
+            platform=nomes.get(p.platform_id, "workana"),
         )
         for p in session.exec(stmt).all()
     ]
 
 
 @router.post("/portfolios/sync", response_model=list[PortfolioOut])
-async def sync_portfolios(session: Session = Depends(get_session)):
-    """Lê os títulos reais dos portfólios do perfil, direto da Workana.
+async def sync_portfolios(
+    platform: str = "workana", session: Session = Depends(get_session)
+):
+    """Lê os títulos reais dos portfólios do perfil, direto da plataforma.
 
-    O Lucas atualizou o portfólio desde o v1; isto atualiza os rótulos sem
-    renomear à mão. Preserva as tags que ele tenha adicionado.
+    Atualiza os rótulos sem renomear à mão, e preserva as tags que você tenha
+    adicionado — elas são o que a IA usa para casar peça com briefing, e
+    perdê-las numa sincronização seria trocar o trabalho manual de renomear
+    pelo de re-etiquetar.
+
+    ONDE ler muda por plataforma: na Upwork é o seu PERFIL; na Workana é o
+    formulário de proposta de um projeto qualquer, porque lá os portfólios só
+    existem dentro dele. O da Workana é um padrão que um usuário não produz —
+    por isso a operação é RARA e explícita (um botão), nunca automática.
     """
     if not browser.is_running:
         await browser.start(offscreen=bool(get_setting(session, "browser_offscreen")))
 
+    # A UPWORK lê do PERFIL, não de um formulário de proposta.
+    #
+    # Lá os portfólios moram no perfil, e a diferença deixou de ser estética em
+    # 09/09/2026: a Upwork recusa abrir o formulário quando o saldo não cobre a
+    # vaga (modal "Buy Connects"), então a sincronização passou a depender de
+    # ter connects para uma operação que não gasta nenhum.
+    if platform == "upwork":
+        perfil = str(get_setting(session, "upwork_profile_url") or "").strip()
+        if not perfil:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Preencha `upwork_profile_url` nos Ajustes — é de lá que os "
+                    "portfólios são lidos."
+                ),
+            )
+        return await _sincronizar_portfolios(session, platform, perfil)
+
+    # Um lead DESTA plataforma, e o MAIS BARATO que houver.
+    #
+    # A plataforma importa porque o formulário de uma não abre na outra: sem o
+    # filtro, sincronizar a Upwork abriria a URL de um projeto da Workana.
+    #
+    # O preço importa por um motivo que só apareceu usando (09/09/2026): a
+    # Upwork RECUSA abrir o formulário quando o saldo não cobre o custo daquela
+    # vaga. Pegando o lead mais recente, a sincronização caiu numa vaga por hora
+    # de "mais de 6 meses" — das mais caras — e não abriu com 16 connects no
+    # saldo. Ordenar pelo orçamento anunciado é o melhor proxy que temos: o
+    # custo em connects acompanha o tamanho do projeto, e o `connects_required`
+    # real só é legível DENTRO da página, que é justamente o que não abre.
+    #
+    # `budget_min IS NULL` primeiro no ORDER BY empurra para o fim as vagas sem
+    # valor anunciado — que na Upwork são as por hora, as mais caras.
+    alvo = platform_by_name(session, platform)
     lead = session.exec(
-        select(Lead).where(Lead.url != "").order_by(Lead.first_seen_at.desc())  # type: ignore[union-attr]
+        select(Lead)
+        .where(Lead.url != "", Lead.platform_id == alvo.id)
+        .order_by(
+            Lead.budget_min.is_(None),  # type: ignore[union-attr]
+            Lead.budget_min.asc(),  # type: ignore[union-attr]
+        )
     ).first()
     if lead is None:
         raise HTTPException(
             status_code=400,
-            detail="Busque projetos primeiro — preciso de um formulário para ler os portfólios.",
+            detail=(
+                f"Busque projetos na {platform} primeiro — preciso de um "
+                "formulário para ler os portfólios."
+            ),
         )
 
+    return await _sincronizar_portfolios(session, platform, lead.url)
+
+
+async def _sincronizar_portfolios(session: Session, platform: str, url: str):
+    """Lê os portfólios daquela URL e grava, preservando as tags.
+
+    Uma só para as duas plataformas: o que muda é ONDE ler — o perfil na
+    Upwork, o formulário de proposta na Workana —, e não o que fazer com o
+    resultado. Duas cópias divergiriam na primeira vez que alguém mexesse em
+    uma delas, e as tags são o que a IA usa para casar peça com briefing:
+    perdê-las numa sincronização seria trocar o trabalho de renomear pelo de
+    re-etiquetar.
+    """
+    adapter = leads_service.get_adapter(platform)
+    if not hasattr(adapter, "list_portfolios"):
+        raise HTTPException(
+            status_code=400, detail=f"a {platform} não expõe portfólios por proposta"
+        )
     try:
-        reais = await leads_service.get_adapter("workana").list_portfolios(lead.url)
+        reais = await adapter.list_portfolios(url)
     except (NotLoggedIn, ChallengeDetected, BrowserBlocked, ManualHold):
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"falha ao ler portfólios: {exc}") from exc
 
-    workana = platform_by_name(session, "workana")
+    plataforma = platform_by_name(session, platform)
+    # Por PLATAFORMA, e não por `external_ref` solto.
+    #
+    # A Workana identifica portfólio por índice posicional ("0", "1", "2"...).
+    # Qualquer outra plataforma que também use números — e a Upwork é candidata
+    # — colidiria: sincronizar uma renomearia os portfólios da outra, em
+    # silêncio, e a proposta entregaria a peça errada ao cliente.
     existentes = {
         p.external_ref: p
         for p in session.exec(
-            select(PortfolioItem).where(PortfolioItem.kind == "portfolio")
+            select(PortfolioItem).where(
+                PortfolioItem.kind == "portfolio",
+                PortfolioItem.platform_id == plataforma.id,
+            )
         ).all()
     }
     for ref, titulo in reais:
@@ -452,11 +594,11 @@ async def sync_portfolios(session: Session = Depends(get_session)):
         else:
             session.add(
                 PortfolioItem(label=titulo, kind="portfolio", external_ref=ref,
-                             platform_id=workana.id)
+                             platform_id=plataforma.id)
             )
     session.commit()
 
-    await bus.log(f"{len(reais)} portfólios sincronizados da Workana.")
+    await bus.log(f"{len(reais)} portfólios sincronizados da {platform}.")
     return list_portfolios(session)
 
 
@@ -472,14 +614,25 @@ def _template_out(t) -> TemplateOut:
 
 
 @router.get("/template", response_model=TemplateOut)
-def read_template(session: Session = Depends(get_session)):
-    """O texto padrão da proposta. Cria um vazio se ainda não houver nenhum."""
-    return _template_out(templates_service.ensure_template(session))
+def read_template(
+    platform: str | None = None, session: Session = Depends(get_session)
+):
+    """O texto padrão da proposta, opcionalmente o DESTA plataforma.
+
+    Sem `platform`, o global — que é o da Workana, já que ela não tem template
+    próprio. Com, o dela; e se não existir, um é criado já com o texto do idioma
+    configurado, para você editar em vez de escrever do zero.
+    """
+    return _template_out(templates_service.ensure_template(session, platform))
 
 
 @router.patch("/template", response_model=TemplateOut)
-def update_template(req: UpdateTemplateRequest, session: Session = Depends(get_session)):
-    t = templates_service.ensure_template(session)
+def update_template(
+    req: UpdateTemplateRequest,
+    platform: str | None = None,
+    session: Session = Depends(get_session),
+):
+    t = templates_service.ensure_template(session, platform)
     if req.name is not None and req.name.strip():
         t.name = req.name.strip()
     if req.body is not None:
@@ -491,21 +644,33 @@ def update_template(req: UpdateTemplateRequest, session: Session = Depends(get_s
 
 
 @router.get("/template/preview", response_model=TemplatePreviewOut)
-def preview_template(lead_id: int | None = None, session: Session = Depends(get_session)):
+def preview_template(
+    lead_id: int | None = None,
+    platform: str | None = None,
+    session: Session = Depends(get_session),
+):
     """O template renderizado — o texto exato que o cliente receberia.
 
-    Usa um lead real (o mais recente, ou o que você indicar) para resolver
-    `%client` e `%service`. Sem leads, mostra o template cru.
+    Usa um lead real para resolver `%client` e `%service`. Com `platform`, um
+    lead DELA: prever o texto da Upwork com um lead da Workana mostraria a
+    frase de serviço em português dentro do template em inglês, que é
+    exatamente o defeito que a tela existe para deixar ver.
     """
+    stmt = select(Lead).where(Lead.url != "")
+    if platform:
+        alvo = platform_by_name(session, platform)
+        stmt = stmt.where(Lead.platform_id == alvo.id)
     lead = (
         session.get(Lead, lead_id)
         if lead_id is not None
         else session.exec(
-            select(Lead).where(Lead.url != "").order_by(Lead.first_seen_at.desc())  # type: ignore[union-attr]
+            stmt.order_by(Lead.first_seen_at.desc())  # type: ignore[union-attr]
         ).first()
     )
     if lead is None:
-        return TemplatePreviewOut(rendered=templates_service.ensure_template(session).body)
+        return TemplatePreviewOut(
+            rendered=templates_service.ensure_template(session, platform).body
+        )
     return TemplatePreviewOut(rendered=render_message(session, lead))
 
 
@@ -638,6 +803,11 @@ async def enqueue(req: EnqueueRequest, session: Session = Depends(get_session)):
             message=req.message or render_message(session, session.get(Lead, req.lead_id)),  # type: ignore[arg-type]
             portfolio_refs=req.portfolio_refs,
             attachment_names=req.attachment_names,
+            payment_mode=req.payment_mode,
+            project_duration=req.project_duration,
+            boost_connects=req.boost_connects,
+            rate_increase_every=req.rate_increase_every,
+            rate_increase_percent=req.rate_increase_percent,
         )
     except queue_service.Enqueued as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -690,6 +860,113 @@ async def mark_sent(proposal_id: int, session: Session = Depends(get_session)):
     return _queue_out(session, p)
 
 
+@router.patch("/queue/{proposal_id}", response_model=QueueItemOut)
+async def update_queued(
+    proposal_id: int,
+    req: UpdateQueuedRequest,
+    session: Session = Depends(get_session),
+):
+    """Edita uma proposta que ainda não saiu — texto, valor, portfólios, anexos.
+
+    É o que o botão "Editar" do cartão da Fila usa: ele reabre o MESMO diálogo
+    de enfileirar, já preenchido, e salva por aqui. Um segundo editor divergiria
+    do primeiro na primeira vez que alguém mexesse em um dos dois, e os campos
+    que só existem no diálogo ficariam inalcançáveis.
+    """
+    try:
+        p = queue_service.update_draft(
+            session,
+            proposal_id,
+            bid_amount=req.bid_amount,
+            message=req.message,
+            portfolio_refs=req.portfolio_refs,
+            attachment_names=req.attachment_names,
+            payment_mode=req.payment_mode,
+            project_duration=req.project_duration,
+            boost_connects=req.boost_connects,
+            rate_increase_every=req.rate_increase_every,
+            rate_increase_percent=req.rate_increase_percent,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if p is None:
+        raise HTTPException(
+            status_code=404, detail="proposta não encontrada ou já enviada"
+        )
+    await bus.emit("queue_changed")
+    return _queue_out(session, p)
+
+
+@router.post("/queue/{proposal_id}/preview")
+async def preview_queued(proposal_id: int, session: Session = Depends(get_session)):
+    """Preenche a proposta no navegador e ENTREGA a janela, sem enviar.
+
+    Existe por causa da economia da Upwork: 9 connects por proposta de um saldo
+    de 32 são TRÊS tentativas. Um campo obrigatório que o preenchimento erre não
+    devolve "faltou o campo X" — devolve "o formulário continuou na tela", e o
+    saldo já foi. Esta rota valida cada seletor contra o site real por zero
+    connects.
+
+    **Não muda o estado da proposta.** Ela continua na fila exatamente como
+    estava: você confere, clica em enviar você mesmo, e marca "Já enviei". Se
+    fechar sem enviar, nada aconteceu. Marcar como enviada aqui seria afirmar um
+    fato que depende de um clique que ainda não houve.
+
+    Não é só da Upwork — qualquer adapter que implemente `prepare_in_browser`
+    ganha o botão. Mas é lá que ela paga.
+    """
+    proposal = session.get(Proposal, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="proposta não encontrada")
+
+    lead = session.get(Lead, proposal.lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="o lead sumiu do banco")
+
+    plataforma = session.get(Platform, lead.platform_id)
+    nome = plataforma.name if plataforma else "workana"
+    adapter = queue_service.get_adapter(nome)
+    if not hasattr(adapter, "prepare_in_browser"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"a {nome} não tem conferência no navegador",
+        )
+
+    draft = ProposalDraft(
+        lead_url=lead.url,
+        message=proposal.message,
+        bid_amount=proposal.bid_amount,
+        client_name=(lead.author or "").split()[0] if lead.author else "",
+        portfolio_refs=list(proposal.portfolio_refs),
+        attachment_names=list(proposal.attachment_names),
+        payment_mode=proposal.payment_mode or "project",
+        duration=proposal.project_duration or "",
+        boost_connects=proposal.boost_connects or 0,
+        rate_increase_every=proposal.rate_increase_every or "",
+        rate_increase_percent=proposal.rate_increase_percent or "",
+    )
+    try:
+        resultado = await adapter.prepare_in_browser(draft)
+    except (NotLoggedIn, ChallengeDetected, BrowserBlocked, ManualHold):
+        raise
+    except Exception as exc:
+        log.exception("conferência da proposta %s falhou", proposal_id)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    # O que o adapter APRENDEU com o site nesta passagem. Mesmo escritor do
+    # envio: duas cópias divergiriam, e a que divergiria em silêncio seria a do
+    # envio, que ninguém fica olhando.
+    queue_service.gravar_opcoes_aprendidas(session, resultado.discovered_options)
+
+    await bus.log(resultado.message)
+    await bus.status_changed()
+    return {
+        "ok": True,
+        "message": resultado.message,
+        "learned_options": resultado.discovered_options,
+    }
+
+
 @router.post("/queue/{proposal_id}/retry", response_model=QueueItemOut)
 async def retry_queued(proposal_id: int, session: Session = Depends(get_session)):
     """Devolve uma proposta que falhou para a fila."""
@@ -739,12 +1016,58 @@ async def patch_settings(patch: SettingsPatch, session: Session = Depends(get_se
     if desconhecidas:
         raise HTTPException(status_code=400, detail=f"chaves desconhecidas: {sorted(desconhecidas)}")
 
+    # Os interruptores não existem no global — ver `config.PLATFORM_EXCLUSIVE`.
+    # Recusar em vez de gravar é a mesma decisão de `set_platform_setting`: uma
+    # escrita que não faz nada é indistinguível, para quem a fez, de uma que
+    # faz. Foi assim que ligar o preparo automático "da Workana" o ligou na
+    # Upwork — a tela gravava no lugar errado e nada reclamava.
+    no_global = set(patch.values) & config.PLATFORM_EXCLUSIVE
+    if no_global:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{sorted(no_global)}: são por plataforma. Grave dentro de "
+                "platform_settings[<plataforma>], não no global."
+            ),
+        )
+
+    # O MIOLO de `platform_settings` não é alcançado pela checagem acima: ela vê
+    # a chave de topo e para. Sem isto, um override numa chave que ninguém lê
+    # seria gravado em silêncio — e um ajuste que não faz nada é indistinguível,
+    # para quem configurou, de um que faz.
+    if "platform_settings" in patch.values:
+        bruto = patch.values["platform_settings"] or {}
+        if not isinstance(bruto, dict):
+            raise HTTPException(
+                status_code=400, detail="platform_settings precisa ser um objeto"
+            )
+        for plataforma, valores in bruto.items():
+            if not isinstance(valores, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"platform_settings[{plataforma}] precisa ser um objeto",
+                )
+            nao_sobrescreviveis = set(valores) - config.PLATFORM_OVERRIDABLE
+            if nao_sobrescreviveis:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{plataforma}: chaves não sobrescrevíveis por plataforma: "
+                        f"{sorted(nao_sobrescreviveis)}"
+                    ),
+                )
+
     for key, value in patch.values.items():
         # Segredo com a sentinela = "mantenha o que já está salvo": não sobrescreve.
         if key in _SECRET_SETTINGS and value == SECRET_KEPT:
             continue
         set_setting(session, key, value)
     session.commit()
+
+    # Ligar `polling_enabled` nos Ajustes tem que ligar o poller AGORA, não no
+    # próximo restart. "Mudei o ajuste e nada aconteceu" é o modo de falha que
+    # `_migrate_queue_pacing` documenta ter custado caro.
+    poller.supervisor.reconcile(session)
 
     await bus.status_changed()
     return SettingsOut(
@@ -765,6 +1088,7 @@ def _browser_status() -> BrowserStatus:
         offscreen=browser.offscreen,
         blocked=browser.blocked,
         block_reason=browser.block_reason,
+        blocks={k: motivo for k, (motivo, _) in browser.active_blocks().items()},
         manual_hold=browser.manual_hold,
     )
 
@@ -822,17 +1146,53 @@ async def finish_login():
 
 
 @router.post("/browser/unblock", response_model=BrowserStatus)
-async def unblock_browser():
+async def unblock_browser(
+    platform: str = "*", session: Session = Depends(get_session)
+):
     """Fecha o disjuntor depois de um desafio.
 
-    Só VOCÊ chama isto, e só depois de abrir a Workana e resolver o que ela
+    Só VOCÊ chama isto, e só depois de abrir a plataforma e resolver o que ela
     pediu. O app nunca se libera sozinho: tentar de novo contra um bloqueio
     ativo é exatamente como um captcha vira uma conta suspensa.
+
+    Sem argumento libera TUDO, que é o que o botão da barra sempre significou.
+    Com uma plataforma, libera só a dela — assim resolver o captcha da Upwork
+    não declara, de brinde, que o problema da Workana também acabou.
     """
-    browser.unblock()
-    await bus.log("Bloqueio liberado por você. A automação pode voltar.")
+    browser.unblock(platform)
+    # Um poller que parou por causa do bloqueio volta a rodar. Ele já pula
+    # sozinho enquanto o disjuntor está aberto, mas pode ter sido derrubado
+    # entre um ciclo e outro.
+    poller.supervisor.reconcile(session)
+    onde = "" if platform == "*" else f" ({platform})"
+    await bus.log(f"Bloqueio liberado por você{onde}. A automação pode voltar.")
     await bus.status_changed()
     return _browser_status()
+
+
+@router.get("/platforms/{platform}/health", response_model=SourceHealthOut)
+async def source_health(platform: str):
+    """A fonte de leads desta plataforma consegue funcionar agora?
+
+    Existe para o Lucas poder testar sem disparar uma busca inteira — e, quando
+    a Upwork tiver duas fontes, para dizer POR QUAL delas a busca está indo. Um
+    "não achou nada" com a via errada ativa é indepurável sem isto.
+    """
+    try:
+        fonte = leads_service.get_source(platform)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    saude = await fonte.healthcheck()
+    return SourceHealthOut(
+        platform=platform,
+        source=getattr(fonte, "source_name", platform),
+        ok=saude.ok,
+        detail=saude.detail,
+        mode=saude.mode,
+        uses_browser=bool(getattr(fonte, "uses_browser", True)),
+        min_poll_seconds=int(getattr(fonte, "min_poll_seconds", 0)),
+    )
 
 
 @router.get("/browser/logged_in")
@@ -864,7 +1224,14 @@ def read_status(session: Session = Depends(get_session)):
         queue_size=len(fila),
         sent_today=queue_service.sent_today(session),
         max_per_day=int(get_setting(session, "queue_max_per_day")),
-        polling_enabled=bool(get_setting(session, "polling_enabled")),
+        # "Alguma plataforma com busca automática ligada". Era `get_setting` do
+        # global, que deixou de existir para esta chave — lê-lo aqui diria
+        # sempre "desligado", que é a informação errada de um jeito silencioso.
+        polling_enabled=any(
+            bool(get_platform_setting(session, p.name, "polling_enabled"))
+            for p in session.exec(select(Platform).where(Platform.active)).all()
+        ),
+        polling_running=poller.supervisor.running(),
         ai_enabled=bool(get_setting(session, "ai_enabled")),
         ai_cost_this_month_usd=round(custo, 4),
         outbox_pending=outbox.pending_count(session),
@@ -885,13 +1252,7 @@ def rescore_all(session: Session = Depends(get_session)):
     commitar — o trabalho acontecia e a resposta virava 500. Como o botão do app
     não mostrava erro nenhum, o sintoma era "o Repontuar não faz nada".
     """
-    cfg = strategy.build_score_config(session)
-    afetados = leads_service.visible_leads(session)
-    for lead in afetados:
-        leads_service.rescore(lead, cfg)
-        session.add(lead)
-    session.commit()
-    return {"rescored": len(afetados)}
+    return {"rescored": leads_service.rescore_all(session)}
 
 
 # ----------------------------------------------------------------------

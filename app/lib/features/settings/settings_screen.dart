@@ -4,10 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../leads/platform_tabs.dart';
 import 'ai_settings.dart';
 import 'bid_rules_editor.dart';
 import 'portfolios_settings.dart';
 import 'template_settings.dart';
+import 'polling_settings.dart';
 
 /// Ajustes. Tira do banco (onde só o dev mexia) e põe na sua mão: preços por
 /// tipo de serviço, ritmo da fila, template, IA, portfólios e anexos.
@@ -33,6 +35,10 @@ class SettingsScreen extends ConsumerWidget {
           const BidRulesEditor(),
           const SizedBox(height: 16),
           const TemplateSettings(),
+          const SizedBox(height: 16),
+          // Antes da fila de propósito: buscar vem antes de enviar, e é a
+          // ordem em que o Lucas pensa sobre as duas coisas.
+          PollingSettings(values: values),
           const SizedBox(height: 16),
           _FilaEnvio(values: values),
           const SizedBox(height: 16),
@@ -273,28 +279,40 @@ class _FilaEnvio extends ConsumerStatefulWidget {
 }
 
 class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
-  late final TextEditingController _intervalMin;
-  late final TextEditingController _intervalMax;
-  late final TextEditingController _maxDay;
-  late final TextEditingController _pages;
+  String _plataforma = 'workana';
+  String? _carregadaPara;
+
+  final _intervalMin = TextEditingController();
+  final _intervalMax = TextEditingController();
+  final _maxDay = TextEditingController();
+  final _connects = TextEditingController();
+  final _pages = TextEditingController();
   late bool _offscreen;
+
+  /// Espelha `get_platform_setting`: override se houver, global se não.
+  Map<String, dynamic> _vigentes(Map<String, dynamic> s) {
+    final over =
+        (s['platform_settings'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final dela = (over[_plataforma] as Map?)?.cast<String, dynamic>() ?? const {};
+    return {...s, ...dela};
+  }
+
+  void _load() {
+    if (_carregadaPara == _plataforma) return;
+    _carregadaPara = _plataforma;
+
+    final v = _vigentes(widget.values);
+    _intervalMin.text = '${(v['queue_interval_min_seconds'] as num?)?.toInt() ?? 180}';
+    _intervalMax.text = '${(v['queue_interval_max_seconds'] as num?)?.toInt() ?? 480}';
+    _maxDay.text = '${(v['queue_max_per_day'] as num?)?.toInt() ?? 15}';
+    _connects.text = '${(v['connects_budget_per_day'] as num?)?.toInt() ?? 0}';
+    _pages.text = '${(v['search_pages'] as num?)?.toInt() ?? 3}';
+  }
 
   @override
   void initState() {
     super.initState();
     final v = widget.values;
-    _intervalMin = TextEditingController(
-      text: '${(v['queue_interval_min_seconds'] as num?)?.toInt() ?? 180}',
-    );
-    _intervalMax = TextEditingController(
-      text: '${(v['queue_interval_max_seconds'] as num?)?.toInt() ?? 480}',
-    );
-    _maxDay = TextEditingController(
-      text: '${(v['queue_max_per_day'] as num?)?.toInt() ?? 15}',
-    );
-    _pages = TextEditingController(
-      text: '${(v['search_pages'] as num?)?.toInt() ?? 3}',
-    );
     _offscreen = (v['browser_offscreen'] as bool?) ?? false;
   }
 
@@ -303,15 +321,56 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
     _intervalMin.dispose();
     _intervalMax.dispose();
     _maxDay.dispose();
+    _connects.dispose();
     _pages.dispose();
     super.dispose();
   }
 
+  Future<void> _salvar() async {
+    // Estes são POR PLATAFORMA. O ritmo da Upwork não é o da Workana: lá a
+    // proposta custa 9 connects, aqui a conexão é barata.
+    final daPlataforma = <String, dynamic>{
+      'queue_interval_min_seconds': int.tryParse(_intervalMin.text) ?? 180,
+      'queue_interval_max_seconds': int.tryParse(_intervalMax.text) ?? 480,
+      'queue_max_per_day': int.tryParse(_maxDay.text) ?? 15,
+      'connects_budget_per_day': int.tryParse(_connects.text) ?? 0,
+      'search_pages': int.tryParse(_pages.text) ?? 3,
+    };
+    final over = <String, dynamic>{
+      ...((widget.values['platform_settings'] as Map?)
+              ?.cast<String, dynamic>() ??
+          const {}),
+    };
+    over[_plataforma] = {
+      ...((over[_plataforma] as Map?)?.cast<String, dynamic>() ?? const {}),
+      ...daPlataforma,
+    };
+
+    // `browser_offscreen` fica FORA das abas: é um ajuste do navegador, que é
+    // um só para o app inteiro. Uma janela escondida na Workana e visível na
+    // Upwork não é uma configuração possível.
+    await saveSettings(context, ref, {
+      'platform_settings': over,
+      'browser_offscreen': _offscreen,
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    _load();
+    final info = platformInfo(_plataforma);
+
     return SettingsCard(
       title: 'Fila e envio',
       children: [
+        SettingsPlatformTabs(
+          atual: _plataforma,
+          onChanged: (p) => setState(() {
+            _plataforma = p;
+            _carregadaPara = null;
+          }),
+        ),
+        const SizedBox(height: 8),
         const Text(
           'O intervalo entre envios é SORTEADO dentro desta faixa. Um envio a '
           'cada X segundos cravados é assinatura de robô — e foi o que a '
@@ -339,12 +398,40 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
           ],
         ),
         const SizedBox(height: 12),
-        _NumField(
-          label: 'Teto diário de envios',
-          controller: _maxDay,
-          help:
-              '0 = sem limite. Volume alto é sinal por si só — 15 é o padrão.',
+        Row(
+          children: [
+            Expanded(
+              child: _NumField(
+                label: 'Teto diário de envios',
+                controller: _maxDay,
+                help: '0 = sem limite. Volume é sinal por si só.',
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _NumField(
+                label: 'Orçamento de connects/dia',
+                controller: _connects,
+                help: _plataforma == 'upwork'
+                    ? 'O freio de CAIXA. Uma proposta custa de 2 a 16.'
+                    : '0 — a ${info.label} não cobra por proposta.',
+              ),
+            ),
+          ],
         ),
+        // Por que DOIS tetos, e não um: o custo varia por vaga, então um limite
+        // de propostas não limita o saldo. "3 por dia" pode ser 6 ou 48
+        // connects.
+        if (_plataforma == 'upwork')
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'Os dois valem ao mesmo tempo, e medem coisas diferentes: o '
+              'primeiro freia volume, o segundo freia gasto. O que vier '
+              'primeiro para a fila da Upwork por hoje.',
+              style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+            ),
+          ),
         const SizedBox(height: 12),
         _NumField(
           label: 'Páginas por busca',
@@ -371,16 +458,8 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
         Align(
           alignment: Alignment.centerRight,
           child: FilledButton(
-            onPressed: () => saveSettings(context, ref, {
-              'queue_interval_min_seconds':
-                  int.tryParse(_intervalMin.text) ?? 180,
-              'queue_interval_max_seconds':
-                  int.tryParse(_intervalMax.text) ?? 480,
-              'queue_max_per_day': int.tryParse(_maxDay.text) ?? 15,
-              'search_pages': int.tryParse(_pages.text) ?? 3,
-              'browser_offscreen': _offscreen,
-            }),
-            child: const Text('Salvar'),
+            onPressed: _salvar,
+            child: Text('Salvar (${info.label})'),
           ),
         ),
       ],

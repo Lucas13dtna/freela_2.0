@@ -9,6 +9,7 @@ import '../models/sent.dart';
 import '../models/status.dart';
 import 'api.dart';
 import 'backend.dart';
+import 'notifications.dart';
 
 final backendProvider = Provider<BackendSupervisor>((_) => BackendSupervisor());
 
@@ -27,10 +28,15 @@ final attachmentItemsProvider = FutureProvider(
   (ref) => ref.watch(apiProvider).attachmentItems(),
 );
 
-/// O texto padrão da proposta (o template pré-preenchido no diálogo).
-final templateProvider = FutureProvider(
-  (ref) => ref.watch(apiProvider).template(),
-);
+/// O texto padrão da proposta, POR PLATAFORMA.
+///
+/// `family` e não um provider solto: a Upwork escreve em inglês e a Workana em
+/// português, e um provider só faria a tela mostrar o texto de uma ao trocar
+/// para a aba da outra até o refetch chegar.
+final templateProvider = FutureProvider.family<
+  ({int id, String name, String body, Map<String, String> placeholders}),
+  String
+>((ref, platform) => ref.watch(apiProvider).template(platform: platform));
 
 /// Todas as configurações (chave/valor). A tela de Ajustes lê e grava aqui.
 final settingsProvider = FutureProvider<Map<String, dynamic>>(
@@ -122,8 +128,28 @@ final eventsProvider = StreamProvider<Map<String, dynamic>>((ref) {
         log.add(
           '${event['platform']}: $stage${extra.isEmpty ? '' : ' ($extra)'}',
         );
-      case 'hot_lead':
-        log.add('Lead quente (${event['score']}): ${event['title']}');
+      case 'hot_leads':
+        final onde = (event['platform'] as String?) ?? '';
+        final quantos = (event['count'] as num?)?.toInt() ?? 0;
+        final titulo = (event['best_title'] as String?) ?? '';
+        final score = (event['best_score'] as num?)?.toInt() ?? 0;
+        log.add(
+          '$quantos projeto(s) novo(s)${onde.isEmpty ? '' : ' na $onde'} '
+          '— melhor ($score): $titulo',
+        );
+        // Notificacao NATIVA, e nao so a linha no painel: com a busca
+        // automatica o app acha coisa enquanto voce faz outra coisa, e um
+        // aviso que exige olhar a tela nao avisa ninguem.
+        notifyHotLeads(
+          platform: onde,
+          count: quantos,
+          bestTitle: titulo,
+          bestScore: score,
+        );
+      case 'leads_changed':
+        // O poller achou coisa nova. A lista se atualiza sozinha — sem isto,
+        // o Lucas so veria os leads novos na proxima vez que trocasse de aba.
+        ref.invalidate(leadsProvider);
       case 'log':
         log.add(event['message'] as String);
       case 'status_changed':
@@ -153,6 +179,22 @@ final statusProvider = FutureProvider<AppStatus>(
 
 /// Filtro de score mínimo. O score PRIORIZA, não barra — conexão é barata —
 /// então o padrão é 0: tudo aparece, ordenado por relevância.
+/// A plataforma em foco na tela de Leads.
+///
+/// Provider e nao estado local do widget porque a barra de ferramentas e a
+/// lista sao irmas: o botao precisa saber a aba para dizer "Buscar na Upwork",
+/// e a lista precisa saber para filtrar. Mesmo motivo do filtro de score.
+class PlatformTab extends Notifier<String> {
+  @override
+  String build() => 'workana';
+
+  void set(String platform) => state = platform;
+}
+
+final platformTabProvider = NotifierProvider<PlatformTab, String>(
+  PlatformTab.new,
+);
+
 class MinScoreFilter extends Notifier<int> {
   @override
   int build() => 0;
@@ -182,13 +224,14 @@ class WorkTierFilter extends Notifier<Set<String>> {
   void clear() => state = const {};
 }
 
-final workTierFilterProvider =
-    NotifierProvider<WorkTierFilter, Set<String>>(WorkTierFilter.new);
+final workTierFilterProvider = NotifierProvider<WorkTierFilter, Set<String>>(
+  WorkTierFilter.new,
+);
 
 class LeadsNotifier extends AsyncNotifier<List<Lead>> {
   @override
   Future<List<Lead>> build() async {
-    // Busca TODOS os leads (score >= 0). O filtro de score mínimo é aplicado na
+    // Busca a lista INTEIRA (score >= 0). O filtro de score mínimo é aplicado na
     // tela, localmente — assim mover o slider é instantâneo e não re-busca no
     // backend a cada micro-movimento (o que causava o flicker).
     return ref.watch(apiProvider).leads(minScore: 0);
@@ -265,6 +308,11 @@ class QueueNotifier extends AsyncNotifier<QueueState> {
     String? message,
     List<String> portfolioRefs = const [],
     List<String> attachmentNames = const [],
+    String paymentMode = 'project',
+    String projectDuration = '',
+    int boostConnects = 0,
+    String rateIncreaseEvery = '',
+    String rateIncreasePercent = '',
   }) async {
     try {
       await ref
@@ -275,6 +323,11 @@ class QueueNotifier extends AsyncNotifier<QueueState> {
             message: message,
             portfolioRefs: portfolioRefs,
             attachmentNames: attachmentNames,
+            paymentMode: paymentMode,
+            projectDuration: projectDuration,
+            boostConnects: boostConnects,
+            rateIncreaseEvery: rateIncreaseEvery,
+            rateIncreasePercent: rateIncreasePercent,
           );
       ref.invalidateSelf();
       ref.invalidate(statusProvider);
@@ -314,6 +367,36 @@ class QueueNotifier extends AsyncNotifier<QueueState> {
     await ref.read(apiProvider).markQueuedSent(id);
     ref.invalidateSelf();
     ref.invalidate(statusProvider);
+  }
+
+  /// Ajusta uma proposta que ainda esta na fila -- texto, valor, entregaveis.
+  Future<void> updateDraft(
+    int id, {
+    double? bidAmount,
+    String? message,
+    List<String>? portfolioRefs,
+    List<String>? attachmentNames,
+    String? paymentMode,
+    String? projectDuration,
+    int? boostConnects,
+    String? rateIncreaseEvery,
+    String? rateIncreasePercent,
+  }) async {
+    await ref
+        .read(apiProvider)
+        .updateQueued(
+          id,
+          bidAmount: bidAmount,
+          message: message,
+          portfolioRefs: portfolioRefs,
+          attachmentNames: attachmentNames,
+          paymentMode: paymentMode,
+          projectDuration: projectDuration,
+          boostConnects: boostConnects,
+          rateIncreaseEvery: rateIncreaseEvery,
+          rateIncreasePercent: rateIncreasePercent,
+        );
+    ref.invalidateSelf();
   }
 }
 

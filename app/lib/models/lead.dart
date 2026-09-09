@@ -10,6 +10,10 @@ class Lead {
   final String budgetRaw;
   final double? budgetMin;
   final double? budgetMax;
+  /// A moeda deste valor. Default BRL para tolerar um backend antigo —
+  /// e porque tudo que ja existe e da Workana, em reais.
+  final String currency;
+
 
   final int? bidsCount;
   final DateTime? postedAt;
@@ -46,6 +50,13 @@ class Lead {
   final String defaultMessage;
 
   final String status;
+
+  /// Apareceu na varredura MAIS RECENTE desta plataforma.
+  ///
+  /// O backend poe estes no topo da lista e limpa a marca na varredura
+  /// seguinte, quando eles se dispersam pela ordem de pontuacao normal. Assim
+  /// o destaque significa sempre "novo desde a ultima vez que voce olhou".
+  final bool isNewBatch;
   final String? autoRejectedReason;
 
   const Lead({
@@ -58,6 +69,7 @@ class Lead {
     required this.budgetRaw,
     required this.budgetMin,
     required this.budgetMax,
+    this.currency = 'BRL',
     required this.bidsCount,
     required this.postedAt,
     required this.skills,
@@ -77,6 +89,7 @@ class Lead {
     required this.budgetHourly,
     required this.defaultMessage,
     required this.status,
+    this.isNewBatch = false,
     required this.autoRejectedReason,
   });
 
@@ -90,6 +103,7 @@ class Lead {
     budgetRaw: j['budget_raw'] as String? ?? '',
     budgetMin: (j['budget_min'] as num?)?.toDouble(),
     budgetMax: (j['budget_max'] as num?)?.toDouble(),
+    currency: j['currency'] as String? ?? 'BRL',
     bidsCount: j['bids_count'] as int?,
     postedAt: j['posted_at'] == null
         ? null
@@ -112,6 +126,7 @@ class Lead {
     budgetHourly: j['budget_hourly'] as bool? ?? false,
     defaultMessage: j['default_message'] as String? ?? '',
     status: j['status'] as String? ?? 'new',
+    isNewBatch: j['is_new_batch'] as bool? ?? false,
     autoRejectedReason: j['auto_rejected_reason'] as String?,
   );
 

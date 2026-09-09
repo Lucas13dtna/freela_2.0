@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from sqlmodel import Session
 
-from freela.db.session import get_setting
+from freela.db.session import get_platform_setting, get_setting
 from freela.services.pricing import BidDecision, price_for_class
 from freela.services.scoring import ModifierWeights, ScoreConfig
 from freela.services.taxonomy import TaxonomyConfig, WorkClass, classify_work
@@ -49,27 +49,72 @@ def classify_lead(session: Session, lead) -> WorkClass:
     )
 
 
+def platform_of(session: Session, lead) -> str:
+    """O nome da plataforma deste lead, para ler os ajustes dela.
+
+    Defensivo de propósito: os testes montam `Lead` solto, sem linha em
+    `platforms`, e um preço que estoura porque a FK não resolveu seria um jeito
+    ruim de descobrir isso.
+    """
+    from freela.db.models import Platform
+
+    pid = getattr(lead, "platform_id", None)
+    if pid is None:
+        return ""
+    plataforma = session.get(Platform, pid)
+    return plataforma.name if plataforma else ""
+
+
 def price_for(session: Session, lead, work_class: WorkClass | None = None) -> BidDecision:
     """Quanto propor neste lead.
 
     `work_class` evita reclassificar quando quem chama já classificou — a rota
     monta o `LeadOut` com uma classificação só, usada para o score e o preço.
+
+    Os valores são lidos POR PLATAFORMA: a tabela em reais da Workana não serve
+    para a Upwork, que cobra em dólar e tem outra âncora de mercado. Sem
+    override, `get_platform_setting` devolve o global — que é exatamente o
+    comportamento anterior.
     """
     wc = work_class or classify_lead(session, lead)
+    plataforma = platform_of(session, lead)
+
+    def ajuste(chave):
+        return get_platform_setting(session, plataforma, chave) if plataforma else get_setting(session, chave)
+
     return price_for_class(
         work_class=wc,
         amounts_by_tier={
-            str(k): float(v)
-            for k, v in (get_setting(session, "bid_amounts_by_tier") or {}).items()
+            str(k): float(v) for k, v in (ajuste("bid_amounts_by_tier") or {}).items()
         },
-        default_amount=float(get_setting(session, "bid_default_amount") or 0),
+        default_amount=float(ajuste("bid_default_amount") or 0),
         announced_max=lead.budget_max,
         hourly=getattr(lead, "budget_hourly", False),
+        hourly_rates_by_tier={
+            str(k): float(v) for k, v in (ajuste("hourly_rates_by_tier") or {}).items()
+        },
+        currency=getattr(lead, "currency", None) or "BRL",
     )
 
 
-def build_score_config(session: Session) -> ScoreConfig:
-    pesos = get_setting(session, "score_modifier_weights") or {}
+def build_score_config(session: Session, platform: str | None = None) -> ScoreConfig:
+    """Os ajustes de pontuação, opcionalmente os DESTA plataforma.
+
+    Os fatores de concorrência são por plataforma porque o custo de errar é: na
+    Workana a conexão é barata e sem teto, e a banda da classe é a informação
+    que importa; na Upwork a proposta custa 9 connects de um saldo de 32, e um
+    projeto saturado é dinheiro jogado fora por melhor que seja o tipo dele.
+
+    Sem `platform`, tudo cai no global — que é o comportamento de sempre e o
+    que mantém os testes de pontuação existentes válidos sem uma edição.
+    """
+
+    def ajuste(chave):
+        if platform:
+            return get_platform_setting(session, platform, chave)
+        return get_setting(session, chave)
+
+    pesos = ajuste("score_modifier_weights") or {}
     bandas = get_setting(session, "score_bands") or {}
     return ScoreConfig(
         modifiers=ModifierWeights(
@@ -81,7 +126,8 @@ def build_score_config(session: Session) -> ScoreConfig:
         taxonomy=build_taxonomy(session),
         bands={str(k): [float(v[0]), float(v[1])] for k, v in bandas.items() if len(v) == 2},
         freshness_halflife_hours=float(get_setting(session, "score_freshness_halflife_hours")),
-        competition_saturation=int(get_setting(session, "score_competition_saturation")),
+        competition_saturation=int(ajuste("score_competition_saturation")),
+        competition_penalty=float(ajuste("score_competition_penalty") or 0.0),
         budget_floor_ratio=float(get_setting(session, "budget_floor_ratio")),
         min_acceptable_price=float(get_setting(session, "min_acceptable_price")),
     )

@@ -50,9 +50,34 @@ class EventBus:
     async def search_progress(self, platform: str, stage: str, **extra: Any) -> None:
         await self.emit("search_progress", platform=platform, stage=stage, **extra)
 
-    async def hot_lead(self, lead_id: int, title: str, score: int) -> None:
-        """Lead acima do limiar — o Flutter dispara notificação nativa."""
-        await self.emit("hot_lead", lead_id=lead_id, title=title, score=score)
+    async def hot_leads(
+        self, platform: str, count: int, best_title: str, best_score: int
+    ) -> None:
+        """UMA notificação por plataforma por ciclo, com o resumo do que apareceu.
+
+        Antes era uma por lead, com teto de cinco. Cinco notificações seguidas
+        não são cinco avisos: são um aviso e quatro interrupções — e a reação a
+        isso é desligar a notificação inteira, que custa justamente os leads que
+        ela existia para não deixar passar.
+
+        O melhor lead vai no texto porque é o que decide se você larga o que
+        está fazendo. "3 projetos novos" não decide nada; "3 novos, o melhor com
+        88" decide.
+
+        `platform` acompanha porque com duas plataformas "lead quente: X" não
+        diz em qual aba procurar.
+        """
+        await self.emit(
+            "hot_leads",
+            platform=platform,
+            count=count,
+            best_title=best_title,
+            best_score=best_score,
+        )
+
+    async def leads_changed(self) -> None:
+        """A lista de leads mudou sozinha — o poller achou coisa nova."""
+        await self.emit("leads_changed")
 
     async def status_changed(self) -> None:
         """Pede à UI que recarregue a barra de status."""

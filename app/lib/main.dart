@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'core/notifications.dart';
 import 'core/providers.dart';
 import 'core/theme.dart';
 import 'features/shell/app_shell.dart';
@@ -9,6 +10,9 @@ import 'features/shell/app_shell.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
+  // Falhar aqui nao derruba o app: a funcao engole o erro e as notificacoes
+  // viram no-op. Notificacao e conveniencia; nao abrir o app nao e.
+  await initNotifications();
 
   // O v1 travava a janela em 1000x792 e usava alturas fixas de 595px — por isso
   // nada podia ser redimensionado. Aqui a janela é redimensionável de verdade.

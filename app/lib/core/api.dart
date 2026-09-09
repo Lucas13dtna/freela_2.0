@@ -103,7 +103,9 @@ class Api {
   }
 
   /// Seus portfólios (por link), para escolher quais entregar.
-  Future<List<({int id, String label, String ref, List<String> tags})>>
+  Future<
+    List<({int id, String label, String ref, List<String> tags, String platform})>
+  >
   portfolios() async {
     final r = await http.get(_u('/portfolios'));
     final data = await _decode(r) as List;
@@ -114,15 +116,20 @@ class Api {
         label: m['label'] as String,
         ref: m['external_ref'] as String,
         tags: (m['tags'] as List?)?.cast<String>() ?? const <String>[],
+        platform: m['platform'] as String? ?? 'workana',
       );
     }).toList();
   }
 
-  /// Lê os títulos reais dos portfólios direto da Workana e atualiza os rótulos.
-  Future<void> syncPortfolios() async {
+  /// Le os titulos reais dos portfolios direto da plataforma.
+  ///
+  /// Abre o formulario de proposta de um projeto ao qual nao vamos nos
+  /// candidatar -- operacao rara e explicita, nunca automatica. Na Upwork nao
+  /// gasta connects: o debito acontece no envio.
+  Future<void> syncPortfolios({String platform = 'workana'}) async {
     await _decode(
       await http
-          .post(_u('/portfolios/sync'))
+          .post(_u('/portfolios/sync', {'platform': platform}))
           .timeout(const Duration(minutes: 2)),
     );
   }
@@ -221,10 +228,17 @@ class Api {
   /// Rota própria, fora de [sent]: aquela lista é uma caixa de entrada que cabe
   /// inteira na resposta, esta só cresce — e juntá-las faria a aba Fila carregar
   /// o passado inteiro para mostrar o presente.
-  Future<List<DecidedProposal>> decided(String outcome, {int limit = 50}) async {
-    final r = await http.get(_u('/proposals/decided?outcome=$outcome&limit=$limit'));
+  Future<List<DecidedProposal>> decided(
+    String outcome, {
+    int limit = 50,
+  }) async {
+    final r = await http.get(
+      _u('/proposals/decided?outcome=$outcome&limit=$limit'),
+    );
     return (await _decode(r) as List)
-        .map((e) => DecidedProposal.fromJson((e as Map).cast<String, dynamic>()))
+        .map(
+          (e) => DecidedProposal.fromJson((e as Map).cast<String, dynamic>()),
+        )
         .toList();
   }
 
@@ -339,8 +353,10 @@ class Api {
 
   /// O template que vem pré-preenchido no diálogo de enfileirar.
   Future<({int id, String name, String body, Map<String, String> placeholders})>
-  template() async {
-    final r = await http.get(_u('/template'));
+  template({String? platform}) async {
+    final r = await http.get(
+      _u('/template', {'platform': ?platform}),
+    );
     final m = (await _decode(r) as Map).cast<String, dynamic>();
     return (
       id: m['id'] as int,
@@ -352,10 +368,14 @@ class Api {
     );
   }
 
-  Future<void> updateTemplate({String? name, String? body}) async {
+  Future<void> updateTemplate({
+    String? name,
+    String? body,
+    String? platform,
+  }) async {
     await _decode(
       await http.patch(
-        _u('/template'),
+        _u('/template', {'platform': ?platform}),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({'name': ?name, 'body': ?body}),
       ),
@@ -363,8 +383,10 @@ class Api {
   }
 
   /// O template renderizado num lead real — o texto exato que o cliente veria.
-  Future<String> templatePreview() async {
-    final r = await http.get(_u('/template/preview'));
+  Future<String> templatePreview({String? platform}) async {
+    final r = await http.get(
+      _u('/template/preview', {'platform': ?platform}),
+    );
     return (await _decode(r) as Map)['rendered'] as String? ?? '';
   }
 
@@ -412,6 +434,18 @@ class Api {
     );
   }
 
+  /// Preenche a proposta no navegador e ENTREGA a janela, sem enviar.
+  ///
+  /// Devolve a mensagem do backend, que diz o que conferir. NAO muda o estado
+  /// da proposta: ela continua na fila do jeito que estava, e quem envia e
+  /// voce, com o proprio dedo.
+  Future<String> previewQueued(int proposalId) async {
+    final r = await _decode(
+      await http.post(_u('/queue/$proposalId/preview')),
+    );
+    return ((r as Map)['message'] as String?) ?? 'Formulário preenchido.';
+  }
+
   /// Você terminou de logar; a automação volta a poder usar o navegador.
   Future<void> finishLogin() async {
     await _decode(await http.post(_u('/browser/login/done')));
@@ -444,6 +478,11 @@ class Api {
     String? message,
     List<String> portfolioRefs = const [],
     List<String> attachmentNames = const [],
+    String paymentMode = 'project',
+    String projectDuration = '',
+    int boostConnects = 0,
+    String rateIncreaseEvery = '',
+    String rateIncreasePercent = '',
   }) async {
     final r = await http.post(
       _u('/queue'),
@@ -455,6 +494,11 @@ class Api {
         'message': ?message,
         'portfolio_refs': portfolioRefs,
         'attachment_names': attachmentNames,
+        'payment_mode': paymentMode,
+        'project_duration': projectDuration,
+        'boost_connects': boostConnects,
+        'rate_increase_every': rateIncreaseEvery,
+        'rate_increase_percent': rateIncreasePercent,
       }),
     );
     return QueueItem.fromJson(
@@ -484,4 +528,45 @@ class Api {
   Future<void> retryQueued(int proposalId) async {
     await _decode(await http.post(_u('/queue/$proposalId/retry')));
   }
+
+  /// Edita uma proposta que ainda NAO saiu.
+  ///
+  /// Campo `null` significa "nao mexa", nao "apague": a UI manda so o que
+  /// mudou, e um dialogo que nao carregou os anexos nao pode limpa-los ao
+  /// salvar o texto.
+  ///
+  /// A fila escoa devagar de proposito, entao uma proposta enfileirada de
+  /// manha pode sair a tarde -- da tempo de corrigir uma frase sem cancelar e
+  /// refazer o valor, os portfolios e os anexos por causa de uma linha.
+  Future<void> updateQueued(
+    int proposalId, {
+    double? bidAmount,
+    String? message,
+    List<String>? portfolioRefs,
+    List<String>? attachmentNames,
+    String? paymentMode,
+    String? projectDuration,
+    int? boostConnects,
+    String? rateIncreaseEvery,
+    String? rateIncreasePercent,
+  }) async {
+    await _decode(
+      await http.patch(
+        _u('/queue/$proposalId'),
+        headers: const {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'bid_amount': ?bidAmount,
+          'message': ?message,
+          'portfolio_refs': ?portfolioRefs,
+          'attachment_names': ?attachmentNames,
+          'payment_mode': ?paymentMode,
+          'project_duration': ?projectDuration,
+          'boost_connects': ?boostConnects,
+          'rate_increase_every': ?rateIncreaseEvery,
+          'rate_increase_percent': ?rateIncreasePercent,
+        }),
+      ),
+    );
+  }
+
 }

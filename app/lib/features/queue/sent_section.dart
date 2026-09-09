@@ -5,6 +5,8 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../../models/sent.dart';
+import '../../core/money.dart';
+import '../leads/platform_tabs.dart';
 
 /// As propostas no ar, dentro da tela da Fila.
 ///
@@ -82,6 +84,10 @@ class _SentSectionState extends ConsumerState<SentSection> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _FaixaFunil(funnel: d.funnel),
+            if (d.connects != null) ...[
+              const SizedBox(height: 8),
+              _FaixaConnects(eco: d.connects!),
+            ],
             if (d.proposals.isNotEmpty) ...[
               const SizedBox(height: 14),
               Row(
@@ -144,6 +150,82 @@ class _SentSectionState extends ConsumerState<SentSection> {
           ],
         );
       },
+    );
+  }
+}
+
+/// Quanto custa GANHAR um contrato na Upwork, em connects.
+///
+/// Só ela: na Workana `connects_spent` é 1 fixo, e uma métrica sobre um número
+/// fixo é ruído. O denominador são os contratos ganhos e o numerador é o gasto
+/// INTEIRO, inclusive nas perdidas — é isso que faz dele um custo de aquisição.
+class _FaixaConnects extends StatelessWidget {
+  final ConnectsEconomics eco;
+  const _FaixaConnects({required this.eco});
+
+  @override
+  Widget build(BuildContext context) {
+    final semVitoria = eco.connectsPerWin == null;
+    return AppCard(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+      radius: 10,
+      child: Row(
+        children: [
+          Text(
+            platformInfo(eco.platform).label.toUpperCase(),
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.6,
+              color: AppColors.textMuted,
+            ),
+          ),
+          const SizedBox(width: 18),
+          _Num('${eco.connects}', 'connects'),
+          _Num('${eco.sent}', 'propostas'),
+          _Num('${eco.won}', 'ganhas', cor: AppColors.success),
+          const Spacer(),
+          if (semVitoria)
+            // NÃO mostrar "0" aqui. Zero leria como "não custa nada ganhar",
+            // e o estado real é o oposto: connects gastos e nenhum contrato
+            // ainda. Um número que mente é pior que a ausência dele.
+            const Text(
+              'sem contrato ainda — o custo por vitória aparece na primeira',
+              style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+            )
+          else
+            Tooltip(
+              message:
+                  'Todos os connects gastos divididos pelos contratos ganhos.\n'
+                  'Inclui os das propostas perdidas — é o custo de chegar lá.',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    eco.connectsPerWin!.toStringAsFixed(0),
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primary,
+                    ),
+                  ),
+                  const Text(
+                    'connects por contrato',
+                    style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                  ),
+                  if (eco.revenuePerWin != null)
+                    Text(
+                      '${formatMoney(eco.revenuePerWin!, eco.currency)} por contrato',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -311,7 +393,7 @@ class _Card extends ConsumerWidget {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'R\$ ${proposta.bidAmount.toStringAsFixed(0)}',
+                                formatMoney(proposta.bidAmount, proposta.currency),
                                 style: const TextStyle(
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w700,
@@ -373,6 +455,7 @@ class _Card extends ConsumerWidget {
               proposalId: proposta.id,
               leadTitle: proposta.leadTitle,
               valorInicial: proposta.bidAmount,
+              currency: proposta.currency,
             ),
             child: const Text(
               'Ganhei',
@@ -437,9 +520,9 @@ class _Card extends ConsumerWidget {
                 autofocus: true,
                 keyboardType: TextInputType.number,
                 onSubmitted: (_) => Navigator.pop(ctx, true),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Valor da proposta',
-                  prefixText: 'R\$ ',
+                  prefixText: moneyPrefix(proposta.currency),
                 ),
               ),
               const SizedBox(height: 14),
@@ -613,7 +696,7 @@ class _HistoricoCard extends ConsumerWidget {
                       // No ganho o número é o que entrou, e é a informação
                       // principal do card. Na perda ele é só contexto.
                       ganha
-                          ? 'R\$ ${proposta.amount.toStringAsFixed(0)}'
+                          ? formatMoney(proposta.amount, proposta.currency)
                           : 'Perdida',
                       style: TextStyle(
                         fontSize: 12.5,
@@ -699,6 +782,7 @@ class _HistoricoCard extends ConsumerWidget {
                 proposalId: proposta.id,
                 leadTitle: proposta.leadTitle,
                 valorInicial: proposta.bidAmount,
+                currency: proposta.currency,
                 tituloDialogo: 'Na verdade, fechou!',
               ),
               child: const Text(
@@ -732,6 +816,10 @@ Future<void> registrarGanho(
   required int proposalId,
   required String leadTitle,
   required double valorInicial,
+  /// A moeda do contrato. Vem CONGELADA na proposta, nao da plataforma: um
+  /// contrato fechado ha seis meses tem que continuar sendo lido na moeda em
+  /// que foi fechado.
+  String currency = 'BRL',
   String tituloDialogo = 'Fechou!',
 }) async {
   // O valor da proposta é ponto de partida: o Lucas renegocia antes de fechar.
@@ -762,9 +850,9 @@ Future<void> registrarGanho(
                 controller: valor,
                 autofocus: true,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Valor fechado',
-                  prefixText: 'R\$ ',
+                  prefixText: moneyPrefix(currency),
                   helperText: 'o renegociado, não o da proposta',
                 ),
               ),

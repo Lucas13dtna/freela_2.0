@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../leads/platform_tabs.dart';
 import 'settings_screen.dart';
 import 'tags_editor.dart';
 
@@ -18,48 +19,58 @@ class PortfoliosSettings extends ConsumerStatefulWidget {
 }
 
 class _PortfoliosSettingsState extends ConsumerState<PortfoliosSettings> {
-  bool _syncing = false;
+  /// Qual plataforma está sincronizando agora. `null` = nenhuma.
+  ///
+  /// Guardado como NOME e não como booleano: com dois botões, um booleano
+  /// travaria os dois e você não saberia qual está rodando.
+  String? _sincronizando;
+
+  Future<void> _sync(String plataforma) async {
+    setState(() => _sincronizando = plataforma);
+    try {
+      await ref.read(apiProvider).syncPortfolios(platform: plataforma);
+      ref.invalidate(portfoliosProvider);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Falha ao sincronizar da $plataforma: $e')),
+        );
+      }
+    }
+    if (mounted) setState(() => _sincronizando = null);
+  }
 
   @override
   Widget build(BuildContext context) {
     final portfolios = ref.watch(portfoliosProvider);
 
     return SettingsCard(
-      title: 'Portfólios por link',
+      title: 'Portfólios',
       subtitle:
           'As peças do seu perfil que você entrega nas propostas. As tags são o '
           'que a IA usa para escolher quais mandar — quantas quiser por item.',
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton.icon(
-            onPressed: _syncing
-                ? null
-                : () async {
-                    setState(() => _syncing = true);
-                    try {
-                      await ref.read(apiProvider).syncPortfolios();
-                      ref.invalidate(portfoliosProvider);
-                    } catch (e) {
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('Falha ao sincronizar: $e')),
-                        );
-                      }
-                    }
-                    if (mounted) setState(() => _syncing = false);
-                  },
-            icon: _syncing
-                ? const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.sync, size: 16),
-            label: Text(
-              _syncing ? 'Sincronizando...' : 'Sincronizar títulos da Workana',
-            ),
-          ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final plat in const ['workana', 'upwork'])
+              OutlinedButton.icon(
+                onPressed: _sincronizando != null ? null : () => _sync(plat),
+                icon: _sincronizando == plat
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.sync, size: 16),
+                label: Text(
+                  _sincronizando == plat
+                      ? 'Sincronizando...'
+                      : 'Sincronizar da ${platformInfo(plat).label}',
+                ),
+              ),
+          ],
         ),
         const SizedBox(height: 4),
         const Text(

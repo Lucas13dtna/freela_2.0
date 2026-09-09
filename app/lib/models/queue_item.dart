@@ -11,6 +11,10 @@ class QueueItem {
   final String leadUrl;
 
   final double bidAmount;
+  /// A moeda deste valor. Default BRL para tolerar um backend antigo —
+  /// e porque tudo que ja existe e da Workana, em reais.
+  final String currency;
+
   final String message;
 
   /// queued | sending | sent | failed | cancelled
@@ -20,7 +24,18 @@ class QueueItem {
   final String? error;
   final int attempts;
 
-  final String sentMode; // manual | auto
+  /// manual | auto. Hoje sempre `manual`: o `auto` era do preparo automatico,
+  /// removido em 08/09/2026. Fica porque viaja no payload do outbox para a
+  /// MoveSet Metrics, e o historico ja gravado continua valendo.
+  final String sentMode;
+
+  /// Campos do formulário da Upwork. Nas outras plataformas ficam nos defaults
+  /// e ninguém os lê.
+  final String paymentMode;
+  final String projectDuration;
+  final int boostConnects;
+  final String rateIncreaseEvery;
+  final String rateIncreasePercent;
   final int scoreAtSend;
   final int? bidsAtSend;
 
@@ -33,6 +48,7 @@ class QueueItem {
     required this.leadTitle,
     required this.leadUrl,
     required this.bidAmount,
+    this.currency = 'BRL',
     required this.message,
     required this.status,
     required this.error,
@@ -40,6 +56,11 @@ class QueueItem {
     required this.sentMode,
     required this.scoreAtSend,
     required this.bidsAtSend,
+    this.paymentMode = 'project',
+    this.projectDuration = '',
+    this.boostConnects = 0,
+    this.rateIncreaseEvery = '',
+    this.rateIncreasePercent = '',
     required this.queuedAt,
     required this.sentAt,
   });
@@ -50,6 +71,7 @@ class QueueItem {
     leadTitle: j['lead_title'] as String? ?? '',
     leadUrl: j['lead_url'] as String? ?? '',
     bidAmount: (j['bid_amount'] as num?)?.toDouble() ?? 0,
+    currency: j['currency'] as String? ?? 'BRL',
     message: j['message'] as String? ?? '',
     status: j['status'] as String? ?? 'queued',
     error: j['error'] as String?,
@@ -57,6 +79,11 @@ class QueueItem {
     sentMode: j['sent_mode'] as String? ?? 'manual',
     scoreAtSend: j['score_at_send'] as int? ?? 0,
     bidsAtSend: j['bids_at_send'] as int?,
+    paymentMode: j['payment_mode'] as String? ?? 'project',
+    projectDuration: j['project_duration'] as String? ?? '',
+    boostConnects: j['boost_connects'] as int? ?? 0,
+    rateIncreaseEvery: j['rate_increase_every'] as String? ?? '',
+    rateIncreasePercent: j['rate_increase_percent'] as String? ?? '',
     queuedAt: DateTime.parse(j['queued_at'] as String),
     sentAt: j['sent_at'] == null
         ? null
@@ -66,7 +93,6 @@ class QueueItem {
   bool get isFailed => status == 'failed';
   bool get isSending => status == 'sending';
   bool get isQueued => status == 'queued';
-  bool get isAuto => sentMode == 'auto';
 }
 
 class QueueState {

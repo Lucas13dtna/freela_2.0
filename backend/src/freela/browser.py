@@ -284,13 +284,32 @@ def _restaurar_janelas_do_perfil() -> int:
 class BrowserBlocked(Exception):
     """Disjuntor aberto: um desafio foi detectado e a automação está parada."""
 
-    def __init__(self, reason: str, until: datetime | None) -> None:
+    def __init__(
+        self, reason: str, until: datetime | None, platform: str = "*"
+    ) -> None:
         self.reason = reason
         self.until = until
+        #: Qual plataforma está barrada. "*" = o navegador inteiro.
+        self.platform = platform
+        alvo = "o navegador" if platform == "*" else f"a {platform.capitalize()}"
         super().__init__(
             f"Automação parada: {reason}. "
-            "Abra a Workana no navegador, resolva o desafio e libere no app."
+            f"Abra {alvo}, resolva o desafio e libere no app."
         )
+
+
+class BusyElsewhere(Exception):
+    """Outra operação está com a sessão. Não é erro — é "agora não".
+
+    Existe para o poller. Esperar quatro minutos atrás de um envio de proposta
+    entrega dados velhos de qualquer jeito, e ainda ocupa a sessão na janela em
+    que o Lucas está mexendo no app. Pular e tentar no próximo ciclo é
+    estritamente melhor: nada se perde, porque o ciclo seguinte vem em minutos
+    e a listagem só ficou mais fresca.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("o navegador está ocupado com outra operação")
 
 
 class ManualHold(Exception):
@@ -349,7 +368,7 @@ def _kill_leftover_browsers() -> int:
 class BrowserManager:
     """Dono do ciclo de vida do navegador. Uma instância por processo.
 
-    Serializa TODO acesso: `session()` é o único caminho, e ela segura um lock
+    Serializa o acesso INTEIRO: `session()` é o único caminho, e ela segura um lock
     global. Isso não é conservadorismo — é o modelo de uso que a plataforma
     espera ver. Uma pessoa tem um navegador, uma aba em foco, e faz uma coisa de
     cada vez.
@@ -367,9 +386,17 @@ class BrowserManager:
         self._tab: Page | None = None
         #: True enquanto o Lucas está logando à mão.
         self._manual_hold = False
-        # --- Disjuntor ---
-        self._blocked_until: datetime | None = None
-        self._block_reason: str = ""
+        # --- Disjuntor, POR PLATAFORMA ---
+        #: chave -> (motivo, até quando). A chave "*" é o bloqueio GLOBAL: algo
+        #: que não é de uma plataforma, mas do navegador em si. Um bloqueio "*"
+        #: recusa tudo; um bloqueio "upwork" recusa só a Upwork.
+        #:
+        #: Era um par de campos soltos, e o efeito era um desafio em QUALQUER
+        #: lugar parar TUDO. Com uma plataforma só isso era conservadorismo
+        #: barato. Com duas passa a ser errado: a Upwork interpõe desafio muito
+        #: mais, e um captcha lá mataria a fila da Workana junto — sem que nada
+        #: na Workana tivesse acontecido.
+        self._blocks: dict[str, tuple[str, datetime]] = {}
 
     # ------------------------------------------------------------------
     # Estado
@@ -387,42 +414,113 @@ class BrowserManager:
     def manual_hold(self) -> bool:
         return self._manual_hold
 
+    def _purge_expired(self) -> None:
+        """Tira do mapa os bloqueios cujo cooldown venceu.
+
+        Não é "liberado com confiança": é só deixar de recusar, e o próximo
+        desafio trava de novo na hora. Antes isto morava dentro do getter
+        `blocked`; virou método porque agora há vários leitores.
+        """
+        agora = datetime.now()
+        vencidos = [k for k, (_, ate) in self._blocks.items() if agora >= ate]
+        for chave in vencidos:
+            del self._blocks[chave]
+
+    def blocked_for(self, platform: str) -> bool:
+        """True se ESTA plataforma está barrada — pelo bloqueio dela ou pelo global."""
+        self._purge_expired()
+        return "*" in self._blocks or platform in self._blocks
+
+    def block_reason_for(self, platform: str) -> str:
+        self._purge_expired()
+        entrada = self._blocks.get(platform) or self._blocks.get("*")
+        return entrada[0] if entrada else ""
+
+    def blocked_until_for(self, platform: str) -> datetime | None:
+        self._purge_expired()
+        entrada = self._blocks.get(platform) or self._blocks.get("*")
+        return entrada[1] if entrada else None
+
+    def active_blocks(self) -> dict[str, tuple[str, datetime]]:
+        """Todos os bloqueios ativos, para a barra de status.
+
+        A UI precisa poder dizer QUAL plataforma caiu: "automação bloqueada"
+        sem o nome manda o Lucas conferir as duas.
+        """
+        self._purge_expired()
+        return dict(self._blocks)
+
     @property
     def blocked(self) -> bool:
-        if self._blocked_until is None:
-            return False
-        if datetime.now() >= self._blocked_until:
-            # O cooldown venceu sozinho. Não é "liberado com confiança": é só
-            # deixar de recusar, e o próximo desafio trava de novo na hora.
-            self._blocked_until = None
-            self._block_reason = ""
-            return False
-        return True
+        """Existe QUALQUER bloqueio ativo.
+
+        Mantida — e não trocada por `blocked_for` em todo lugar — porque quem
+        pergunta sem dizer a plataforma (o `/status`, a barra) quer exatamente
+        isto: "tem alguma coisa travada?".
+        """
+        self._purge_expired()
+        return bool(self._blocks)
 
     @property
     def block_reason(self) -> str:
-        return self._block_reason if self.blocked else ""
+        """O motivo de um dos bloqueios ativos; o global tem precedência.
+
+        Quando o bloqueio é de uma plataforma, o nome dela vai junto: sem isso
+        a mesma frase serviria para os dois casos e não diria qual.
+        """
+        self._purge_expired()
+        if not self._blocks:
+            return ""
+        if (glob := self._blocks.get("*")) is not None:
+            return glob[0]
+        chave, (motivo, _) = next(iter(self._blocks.items()))
+        return f"{chave}: {motivo}"
 
     @property
     def blocked_until(self) -> datetime | None:
-        return self._blocked_until if self.blocked else None
+        self._purge_expired()
+        if not self._blocks:
+            return None
+        if (glob := self._blocks.get("*")) is not None:
+            return glob[1]
+        return next(iter(self._blocks.values()))[1]
 
     # ------------------------------------------------------------------
     # Disjuntor
     # ------------------------------------------------------------------
 
-    def block(self, reason: str, cooldown: timedelta = BLOCK_COOLDOWN) -> None:
-        """Abre o disjuntor. Toda `session()` seguinte é recusada."""
-        self._block_reason = reason
-        self._blocked_until = datetime.now() + cooldown
-        log.error("AUTOMAÇÃO BLOQUEADA até %s: %s", self._blocked_until, reason)
+    def block(
+        self,
+        reason: str,
+        platform: str = "*",
+        cooldown: timedelta = BLOCK_COOLDOWN,
+    ) -> None:
+        """Abre o disjuntor de UMA plataforma. Toda `session()` dela é recusada.
 
-    def unblock(self) -> None:
-        """Fecha o disjuntor. Só o Lucas chama isto, depois de resolver."""
-        if self._blocked_until is not None:
-            log.info("automação liberada pelo usuário (estava: %s)", self._block_reason)
-        self._blocked_until = None
-        self._block_reason = ""
+        O default `"*"` preserva o significado de `block(motivo)`: quem não
+        sabe de que plataforma veio o problema está falando do navegador, e
+        parar tudo é a resposta certa nesse caso.
+        """
+        ate = datetime.now() + cooldown
+        self._blocks[platform] = (reason, ate)
+        log.error("AUTOMAÇÃO BLOQUEADA (%s) até %s: %s", platform, ate, reason)
+
+    def unblock(self, platform: str = "*") -> None:
+        """Fecha o disjuntor. Só o Lucas chama isto, depois de resolver.
+
+        `"*"` limpa TUDO, e é o que o botão "liberar" da UI sempre significou:
+        "resolvi o que havia". Passar uma plataforma limpa só a dela — um
+        bloqueio global, se existir, continua de pé, porque ele não era sobre
+        a plataforma que o Lucas acabou de destravar.
+        """
+        self._purge_expired()
+        if platform == "*":
+            if self._blocks:
+                log.info("automação liberada pelo usuário (estava: %s)", self._blocks)
+            self._blocks.clear()
+            return
+        if (anterior := self._blocks.pop(platform, None)) is not None:
+            log.info("automação da %s liberada (estava: %s)", platform, anterior[0])
 
     # ------------------------------------------------------------------
     # Janela — para quem precisa chamar o Lucas no meio de uma operação
@@ -567,14 +665,44 @@ class BrowserManager:
         self._tab = abertas[0] if abertas else await self._context.new_page()
         return self._tab
 
-    def _guard(self) -> None:
-        if self.blocked:
-            raise BrowserBlocked(self._block_reason, self._blocked_until)
+    def _guard(self, platform: str = "*") -> None:
+        """Recusa a sessão se esta plataforma está barrada, ou se o Lucas está logando.
+
+        Com `"*"` a pergunta é "existe algum bloqueio" — o comportamento antigo,
+        conservador, e o certo para quem chama sem declarar a plataforma.
+        """
+        if platform == "*":
+            if self.blocked:
+                raise BrowserBlocked(self.block_reason, self.blocked_until)
+        elif self.blocked_for(platform):
+            raise BrowserBlocked(
+                self.block_reason_for(platform),
+                self.blocked_until_for(platform),
+                platform=platform,
+            )
         if self._manual_hold:
             raise ManualHold()
 
     @asynccontextmanager
-    async def session(self, reason: str) -> AsyncIterator[Page]:
+    async def try_session_pages(
+        self, count: int, reason: str, *, platform: str = "*"
+    ) -> AsyncIterator[list[Page]]:
+        """Como `session_pages`, mas DESISTE se o lock já está tomado.
+
+        A checagem é otimista: entre ver o lock livre e pegá-lo, outra operação
+        pode entrar na frente. Tudo bem — o pior caso é o poller esperar uma
+        vez, e não uma fila de polls empilhados atrás de um envio lento, que é o
+        que este método existe para evitar.
+        """
+        if self._op_lock.locked():
+            raise BusyElsewhere()
+        async with self.session_pages(count, reason, platform=platform) as pages:
+            yield pages
+
+    @asynccontextmanager
+    async def session(
+        self, reason: str, *, platform: str = "*"
+    ) -> AsyncIterator[Page]:
         """Empresta a aba principal para UMA operação.
 
         `reason` aparece no log: quando duas operações disputam a vez, saber quem
@@ -583,12 +711,19 @@ class BrowserManager:
         A aba NÃO é fechada no fim — ela é reaproveitada, como a aba de uma
         pessoa que fica aberta o dia todo.
         """
-        async with self.session_pages(1, reason) as pages:
+        async with self.session_pages(1, reason, platform=platform) as pages:
             yield pages[0]
 
     @asynccontextmanager
-    async def session_pages(self, count: int, reason: str) -> AsyncIterator[list[Page]]:
+    async def session_pages(
+        self, count: int, reason: str, *, platform: str = "*"
+    ) -> AsyncIterator[list[Page]]:
         """Empresta N abas para UMA operação. Todo acesso ao navegador passa aqui.
+
+        `platform` é KEYWORD-ONLY e tem default: as chamadas posicionais que já
+        existiam (`session_pages(3, "busca")`) continuam válidas e continuam
+        significando o que significavam. Quem declara a plataforma ganha o
+        disjuntor dela; quem não declara é barrado por qualquer bloqueio.
 
         O lock continua sendo por OPERAÇÃO, não por aba: a busca pode usar três
         abas ao mesmo tempo, mas enquanto ela roda nada mais toca o navegador —
@@ -600,12 +735,12 @@ class BrowserManager:
         A aba principal é reaproveitada e nunca fechada; as extras são
         temporárias e somem no fim, para não acumular aba órfã.
         """
-        self._guard()
+        self._guard(platform)
 
         async with self._op_lock:
             # Rechecagem: o bloqueio pode ter sido aberto por quem estava na
             # frente na fila do lock — que é justamente o caso que importa.
-            self._guard()
+            self._guard(platform)
 
             await self.ensure_started()
             assert self._context is not None
@@ -663,6 +798,26 @@ class BrowserManager:
             _restaurar_janelas_do_perfil()
             self._manual_hold = True
         log.info("navegador em uso manual: %s", url)
+
+    async def hold_current(self, reason: str) -> None:
+        """Entrega o navegador ao Lucas SEM navegar — a aba fica como está.
+
+        Diferente de `begin_manual`, que abre uma URL: aqui o valor está
+        justamente no que já está na tela. É o que sustenta o "conferir no
+        site": o app preenche o formulário inteiro e para, e o Lucas revisa e
+        clica em enviar com os próprios olhos e o próprio dedo.
+
+        Não pega o `_op_lock`: quem chama já está DENTRO de uma sessão, e pedir
+        o lock aqui travaria contra si mesmo.
+        """
+        self._manual_hold = True
+        try:
+            page = await self._ensure_tab()
+            await page.bring_to_front()
+        except Exception:  # a aba pode ter morrido; o hold vale mesmo assim
+            log.warning("não consegui trazer a aba para a frente", exc_info=True)
+        _restaurar_janelas_do_perfil()
+        log.info("navegador entregue para conferência: %s", reason)
 
     def end_manual(self) -> None:
         """Devolve o navegador à automação — e reesconde, se era para estar."""

@@ -41,10 +41,24 @@ def taxonomia() -> TaxonomyConfig:
 
 @pytest.fixture
 def preco(taxonomia):
-    def _preco(titulo, descricao="", teto=None, hourly=False, valores=None):
+    def _preco(
+        titulo,
+        descricao="",
+        teto=None,
+        hourly=False,
+        valores=None,
+        taxas=None,
+        moeda="BRL",
+    ):
         wc = classify_work(titulo, descricao, None, taxonomia)
         return price_for_class(
-            wc, valores if valores is not None else VALORES, PADRAO, teto, hourly
+            wc,
+            valores if valores is not None else VALORES,
+            PADRAO,
+            teto,
+            hourly,
+            hourly_rates_by_tier=taxas,
+            currency=moeda,
         )
 
     return _preco
@@ -123,11 +137,13 @@ class TestPosicionamento:
         assert preco("Vídeo explicativo para SaaS", teto=None).above_announced_range is False
 
 
-class TestTrabalhoPorHora:
-    """A Workana publica projetos cotados POR HORA ("Menos de R$ 80 / hora").
+class TestPorHoraSemTaxaConfigurada:
+    """Sem tabela de valor/hora, o app continua se recusando a decidir.
 
-    Propor um valor fechado ali é um erro categórico. O app se RECUSA a decidir
-    e manda para revisão, em vez de chutar um número sem sentido.
+    Propor um valor FECHADO num projeto cotado por hora é um erro categórico, e
+    isso não mudou. O que mudou é a conclusão: a recusa deixou de ser a única
+    resposta possível e passou a ser o caso "não sei" — quando não há taxa
+    configurada para aquele tier. Ver `TestPorHoraComTaxaConfigurada`.
     """
 
     def test_nao_propoe_valor_fechado_em_trabalho_por_hora(self, preco):
@@ -144,3 +160,62 @@ class TestTrabalhoPorHora:
         d = preco("Vídeo explicativo para SaaS", hourly=False)
         assert d.needs_review is False
         assert d.amount == 1500.0
+        assert d.is_hourly is False
+
+    def test_a_recusa_diz_o_que_configurar(self, preco):
+        """"Decida manualmente" sem dizer onde configurar é um beco sem saída."""
+        motivo = (preco("Edição de reels", hourly=True).review_reason or "").lower()
+        assert "ajustes" in motivo or "configure" in motivo
+
+
+class TestPorHoraComTaxaConfigurada:
+    """Com tabela de valor/hora, o app responde a pergunta CERTA.
+
+    A pergunta errada era "qual o preço fechado deste projeto?", e recusar-se a
+    respondê-la estava certo. A certa é "quanto vale a minha hora neste tipo de
+    trabalho?" — e essa tem resposta.
+
+    Motivada pela Upwork, onde metade das vagas é por hora: mandar todas para
+    revisão manual esvaziaria a automação justamente na plataforma que ela foi
+    criada para atender.
+    """
+
+    TAXAS = {"explicativo": 120.0, "edicao": 55.0}
+
+    def test_usa_a_taxa_do_tier(self, preco):
+        d = preco("Vídeo explicativo para SaaS", hourly=True, taxas=self.TAXAS)
+        assert d.needs_review is False
+        assert d.amount == 120.0
+        assert d.is_hourly is True
+
+    def test_tier_sem_taxa_ainda_cai_em_revisao(self, preco):
+        """"Não sei" e "não se aplica" são coisas diferentes."""
+        d = preco("Vídeo institucional para empresa", hourly=True, taxas=self.TAXAS)
+        assert d.needs_review is True
+
+    def test_a_regra_diz_que_e_por_hora(self, preco):
+        """Sem isto, "US$ 120" na tela é indistinguível de um preço fechado."""
+        d = preco("Vídeo explicativo para SaaS", hourly=True, taxas=self.TAXAS)
+        assert "hora" in d.rule.lower()
+
+    def test_compara_taxa_com_taxa_anunciada(self, preco):
+        """Comparar valor/hora com valor/hora é legítimo — diferente de comparar
+        um preço fechado com uma taxa, que não significa nada."""
+        d = preco(
+            "Vídeo explicativo para SaaS", hourly=True, teto=80.0, taxas=self.TAXAS
+        )
+        assert d.above_announced_range is True
+
+    def test_carrega_a_moeda(self, preco):
+        d = preco(
+            "Vídeo explicativo para SaaS", hourly=True, taxas=self.TAXAS, moeda="USD"
+        )
+        assert d.currency == "USD"
+
+
+class TestMoedaNoPrecoFechado:
+    def test_moeda_acompanha_a_decisao(self, preco):
+        assert preco("Vídeo explicativo para SaaS", moeda="USD").currency == "USD"
+
+    def test_brl_e_o_default(self, preco):
+        assert preco("Vídeo explicativo para SaaS").currency == "BRL"

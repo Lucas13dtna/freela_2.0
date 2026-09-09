@@ -9,7 +9,9 @@ estático e nenhuma tela quebra:
 
 2. **Redação da proposta** (`draft_proposal_stream`) — streaming, para o texto
    surgir ao vivo na UI. Recebe o briefing + o template + exemplos de trabalhos
-   fechados e escreve algo personalizado.
+   fechados e escreve algo personalizado. A saída passa por `services.estilo`
+   antes de chegar à tela, que apaga as marcas de texto gerado — hoje o
+   travessão entre espaços.
 
 **Prompt caching:** o prefixo ESTÁVEL (perfil do Lucas + catálogo de portfólio)
 vai no `system` com `cache_control`. O briefing volátil vai na mensagem do
@@ -31,8 +33,11 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlmodel import Session, select
 
 from freela.db.models import AiUsage, Lead, PortfolioItem, Proposal
-from freela.db.session import get_engine, get_setting
+from freela.db.session import get_engine, get_platform_setting, get_setting
+from freela.services import estilo, templates
+from freela.services.money import format_amount
 from freela.services.naming import client_display_name
+from freela.services.strategy import platform_of
 
 log = logging.getLogger("freela.ai")
 
@@ -205,9 +210,27 @@ def _portfolio_catalog(session: Session) -> tuple[list[PortfolioItem], list[Port
     return portfolios, anexos
 
 
-def _system_blocks(session: Session) -> list[dict]:
-    """Prefixo estável do system prompt, marcado para cache."""
-    perfil = str(get_setting(session, "ai_profile") or "")
+def _system_blocks(session: Session, platform: str | None = None) -> list[dict]:
+    """Prefixo estável do system prompt, marcado para cache.
+
+    O perfil é lido POR PLATAFORMA. Ele já estava em `PLATFORM_OVERRIDABLE`
+    desde que os ajustes por plataforma nasceram, mas era lido com `get_setting`
+    — ou seja, o override existia no banco, aparecia nos Ajustes, e não
+    chegava ao prompt. Um ajuste que não faz nada é indistinguível, para quem o
+    configurou, de um que faz.
+
+    Cache: plataformas diferentes têm prefixos diferentes e portanto entradas de
+    cache diferentes. É o custo correto — um perfil em inglês e um em português
+    não são o mesmo prefixo, e compartilhá-los é que seria errado.
+    """
+    perfil = str(
+        (
+            get_platform_setting(session, platform, "ai_profile")
+            if platform
+            else get_setting(session, "ai_profile")
+        )
+        or ""
+    )
     portfolios, anexos = _portfolio_catalog(session)
 
     linhas = [perfil, "", "CATÁLOGO DE PORTFÓLIOS (ref → título · tags):"]
@@ -336,7 +359,7 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
     resp = client.messages.create(
         model=model,
         max_tokens=1024,
-        system=_system_blocks(session),
+        system=_system_blocks(session, platform_of(session, lead)),
         tools=[_ANALYSIS_TOOL],
         tool_choice={"type": "tool", "name": "record_analysis"},
         messages=[
@@ -407,9 +430,15 @@ def _similar_projects(session: Session, limit: int = 8) -> list[tuple[str, float
     return exemplos[:limit]
 
 
-def _reais(valor: float) -> str:
-    """R$ 2.500 — separador de milhar do jeito brasileiro."""
-    return f"R$ {valor:,.0f}".replace(",", ".")
+def _reais(valor: float, currency: str = "BRL") -> str:
+    """Formata um valor na moeda do lead. "R$ 2.500", "US$ 1,200".
+
+    Mantido com este nome, e com BRL no default, porque é chamado em vários
+    pontos do prompt e os testes travam a saída em reais. Virou um envelope de
+    uma linha sobre `money.format_amount`, para que exista UMA implementação do
+    formato — ter duas foi como "R$ 2.500" virou 2,5 no v1.
+    """
+    return format_amount(valor, currency)
 
 
 def _posicao_na_faixa(lead: Lead, amount: float) -> str:
@@ -439,6 +468,7 @@ def _posicao_na_faixa(lead: Lead, amount: float) -> str:
             "nem abaixo da faixa."
         )
 
+    moeda = lead.currency or "BRL"
     teto, piso = lead.budget_max, lead.budget_min
     if teto is None and piso is None:
         return (
@@ -449,12 +479,12 @@ def _posicao_na_faixa(lead: Lead, amount: float) -> str:
     if teto is not None and amount > teto:
         return (
             f"POSIÇÃO DA PROPOSTA: ACIMA da faixa anunciada — "
-            f"{_reais(amount)} contra um teto de {_reais(teto)}."
+            f"{_reais(amount, moeda)} contra um teto de {_reais(teto, moeda)}."
         )
     if piso is not None and amount < piso:
         return (
             f"POSIÇÃO DA PROPOSTA: ABAIXO da faixa anunciada — "
-            f"{_reais(amount)} contra um piso de {_reais(piso)}."
+            f"{_reais(amount, moeda)} contra um piso de {_reais(piso, moeda)}."
         )
     return (
         f"POSIÇÃO DA PROPOSTA: DENTRO da faixa anunciada ({lead.budget_raw}). "
@@ -467,7 +497,8 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
     linhas = [
         _briefing_text(lead),
         "",
-        f"VALOR A PROPOR: {_reais(amount)} (ponto de partida, renegociável).",
+        f"VALOR A PROPOR: {_reais(amount, lead.currency or 'BRL')} "
+        "(ponto de partida, renegociável).",
         _posicao_na_faixa(lead, amount),
     ]
     if exemplos:
@@ -481,7 +512,15 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
 
     # Orientações de escrita do Lucas (editáveis nos Ajustes). Vêm por último,
     # logo antes da instrução final, para pesarem mais na redação.
-    guia = str(get_setting(session, "ai_draft_guidance") or "").strip()
+    plataforma = platform_of(session, lead)
+    guia = str(
+        (
+            get_platform_setting(session, plataforma, "ai_draft_guidance")
+            if plataforma
+            else get_setting(session, "ai_draft_guidance")
+        )
+        or ""
+    ).strip()
     if guia:
         linhas.append("")
         linhas.append("ORIENTAÇÕES DE ESCRITA (siga à risca):")
@@ -490,6 +529,23 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
         linhas.append("")
         linhas.append(f"INSTRUÇÃO EXTRA PARA ESTE LEAD: {extra}")
     linhas.append("")
+    # O IDIOMA, antes de tudo o mais na instrução final.
+    #
+    # Sem isto, o modelo escreve na língua do prompt — que é português — e um
+    # cliente americano recebia uma proposta que ele não lê. É a instrução mais
+    # barata do prompt e a que sozinha decide se a proposta serve para alguma
+    # coisa, então vem primeiro e é explícita sobre o idioma do BRIEFING não
+    # mandar: um projeto redigido em português na Upwork continua sendo para um
+    # mercado que responde em inglês.
+    idioma = templates.language_for(session, plataforma)
+    if idioma == "en":
+        linhas.append(
+            "IDIOMA: escreva a proposta INTEIRA em inglês americano natural, "
+            "não traduzido do português — mesmo que este briefing esteja em "
+            "outra língua."
+        )
+        linhas.append("")
+
     instrucao = (
         "Escreva APENAS o texto da proposta, pronto para colar. Sem assunto, sem "
         "assinatura, sem placeholders. Curta (um ou dois parágrafos). "
@@ -532,10 +588,16 @@ def draft_proposal_stream(lead_id: int, amount: float, extra: str | None = None)
         with client.messages.stream(
             model=model,
             max_tokens=1200,
-            system=_system_blocks(session),
+            system=_system_blocks(session, platform_of(session, lead)),
             messages=[{"role": "user", "content": _draft_prompt(session, lead, amount, extra)}],
         ) as stream:
-            for texto in stream.text_stream:
-                yield texto
+            # O texto passa pelo filtro de estilo ANTES de chegar à tela.
+            #
+            # Aqui e não na rota: este é o único ponto por onde a redação sai, e
+            # filtrar na saída significa que o que você lê é exatamente o que
+            # será enviado. Filtrar depois, no envio, mostraria na tela um texto
+            # e mandaria outro — a diferença é pequena, e é justamente por isso
+            # que ninguém a notaria.
+            yield from estilo.filtrar_stream(stream.text_stream)
             final = stream.get_final_message()
         _record(session, "drafting", model, final.usage, lead_id)

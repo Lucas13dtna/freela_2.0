@@ -21,13 +21,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 
-from patchright.async_api import Locator, Page, Response
+from patchright.async_api import Locator, Page
 
 from freela.api.events import bus
 from freela.browser import browser
-from freela.platforms import parsing, selectors
+from freela.platforms import parsing
+from freela.platforms.browser_base import BrowserPlatform
+from freela.platforms.discovery import SourceHealth
+from freela.platforms.browser_base import first_match as _first_match
+from freela.platforms.browser_base import text_of as _text
 from freela.platforms.base import (
     AccountInfo,
     ChallengeDetected,
@@ -53,96 +56,51 @@ TURNSTILE_AUTO_SECONDS = 20
 TURNSTILE_MANUAL_SECONDS = 180
 
 
-async def _first_match(scope: Page | Locator, chain: list[str]) -> Locator | None:
-    """Tenta cada seletor da cadeia e devolve o primeiro que casar."""
-    for css in chain:
-        locator = scope.locator(css).first
-        if await locator.count() > 0:
-            return locator
-    return None
+class WorkanaAdapter(BrowserPlatform):
+    """A Workana. É adapter E fonte de leads ao mesmo tempo.
 
+    Satisfaz o `LeadSource` de `discovery.py` diretamente, sem um embrulho que
+    só delegaria. Ela tem um caminho de descoberta só — scraping —, então uma
+    classe à parte seria indireção sem escolha do outro lado.
 
-async def _text(scope: Page | Locator, chain: list[str]) -> str:
-    locator = await _first_match(scope, chain)
-    if locator is None:
-        return ""
-    return parsing.clean(await locator.inner_text())
+    O que isso compra: o contrato passa a ser exercitado por código de produção
+    ANTES de a Upwork existir. Um Protocol que só o adapter novo implementa é um
+    Protocol que se descobre errado no pior momento.
+    """
 
-
-class WorkanaAdapter:
     name = "workana"
+    display_name = "Workana"
 
-    def __init__(self) -> None:
-        self.sel = selectors.load("workana")
+    # --- Metadados de LeadSource ---
+    #: `name` acima é a chave da plataforma; a fonte se identifica à parte.
+    source_name = "workana:scraping"
+    platform = "workana"
+    uses_browser = True
+    #: 5 min. Conservador porque cada ciclo é uma visita real ao site.
+    min_poll_seconds = 300
+    #: Três abas em paralelo é o que a Workana sempre aguentou — é o que o v2
+    #: restaurou quando trouxe o async de verdade.
+    max_search_pages = 3
 
-    # ------------------------------------------------------------------
-    # Detecção de bloqueio — a checagem que faltava
-    # ------------------------------------------------------------------
+    async def healthcheck(self) -> SourceHealth:
+        """Consegue buscar agora? Checa só o LOGIN, que é o que costuma cair.
 
-    async def _check_challenge(
-        self,
-        page: Page,
-        response: Response | None = None,
-        embedded_ok: bool = False,
-    ) -> None:
-        """Levanta `ChallengeDetected` se a página for um desafio.
-
-        Três camadas, da mais barata para a mais cara:
-
-        1. **Status HTTP.** 403/429/503 são bloqueio, não erro de página. Ninguém
-           olhava o `Response` que o `goto` devolve — 429 passava batido.
-        2. **Seletores conhecidos** (recaptcha, hcaptcha, turnstile, Cloudflare).
-        3. **Texto do body**, sem acento, para o desafio que vier com uma cara
-           que a gente ainda não conhece.
-
-        Deliberadamente sensível: um falso positivo custa uma pausa; um falso
-        negativo custa a conta.
-
-        `embedded_ok=True` desconsidera os `meta.embedded_markers` — hoje só o
-        Turnstile. Vale EXCLUSIVAMENTE no formulário de proposta, onde desde
-        12/08/2026 o widget não é bloqueio: é campo obrigatório, que
-        `_ensure_turnstile` marca e o envio segue. Sem esta exceção, o marcador
-        de Turnstile abre o disjuntor e para o app inteiro a cada proposta que
-        vier com widget — um bloqueio geral por causa de um checkbox. Fora do
-        formulário, um Turnstile continua sendo desafio de verdade.
+        Não faz uma busca inteira de propósito: healthcheck é coisa que se
+        chama à toa, e um que varre a listagem viraria mais uma visita ao site
+        toda vez que alguém abre os Ajustes.
         """
-        if response is not None:
-            ruins = self.sel.get("meta", "challenge_statuses", default=[])
-            if response.status in ruins:
-                raise ChallengeDetected(
-                    "Workana", f"HTTP {response.status}", page.url
-                )
-
-        marcadores = list(self.sel.get("meta", "challenge_markers", default=[]))
-        if embedded_ok:
-            embutidos = set(self.sel.get("meta", "embedded_markers", default=[]))
-            marcadores = [m for m in marcadores if m not in embutidos]
-
-        for css in marcadores:
-            try:
-                if await page.locator(css).count() > 0:
-                    raise ChallengeDetected("Workana", f"seletor {css}", page.url)
-            except ChallengeDetected:
-                raise
-            except Exception:
-                continue  # seletor inválido não pode derrubar a navegação
-
-        textos = self.sel.get("meta", "challenge_texts", default=[])
-        if not textos:
-            return
         try:
-            corpo = parsing.fold(await page.locator("body").inner_text(timeout=3000))
-        except Exception:
-            return
-        for frase in textos:
-            if parsing.fold(frase) in corpo:
-                raise ChallengeDetected("Workana", f"texto {frase!r}", page.url)
-
-    async def _goto(self, page: Page, url: str, embedded_ok: bool = False) -> None:
-        """A única forma de navegar. Navega, checa bloqueio, respira."""
-        response = await page.goto(url, wait_until="domcontentloaded")
-        await self._check_challenge(page, response, embedded_ok=embedded_ok)
-        await humanize.dwell(page)
+            logado = await browser.is_logged_in(
+                self.sel.get("search_urls")["default"],
+                self.sel.get("meta", "logged_out_marker"),
+            )
+        except Exception as exc:
+            return SourceHealth(False, f"{type(exc).__name__}: {exc}", mode="scraping")
+        return SourceHealth(
+            logado,
+            "sessão ativa" if logado else "sessão expirada — faça login",
+            mode="scraping",
+        )
 
     # ------------------------------------------------------------------
     # Busca
@@ -177,7 +135,14 @@ class WorkanaAdapter:
         numeros = [filters.page + i for i in range(max(1, filters.pages))]
         escalonamento = self._escalonamento()
 
-        async with browser.session_pages(len(numeros), "busca na Workana") as pages:
+        # O poller passa `impatient`: se o navegador está ocupado, desiste e
+        # tenta no próximo ciclo em vez de empilhar polls atrás de um envio.
+        abrir = (
+            browser.try_session_pages if filters.impatient else browser.session_pages
+        )
+        async with abrir(
+            len(numeros), "busca na Workana", platform=self.name
+        ) as pages:
             resultados = await asyncio.gather(
                 *(
                     self._search_page(page, filters, numero, atraso=i * escalonamento)
@@ -226,16 +191,6 @@ class WorkanaAdapter:
                     vistos.add(lead.external_id)
                     leads.append(lead)
         return leads
-
-    def _escalonamento(self) -> float:
-        from sqlmodel import Session
-
-        from freela.db.session import get_engine, get_setting
-
-        with Session(get_engine()) as session:
-            lo = float(get_setting(session, "search_stagger_min_seconds") or 0)
-            hi = float(get_setting(session, "search_stagger_max_seconds") or 0)
-        return random.uniform(lo, max(lo, hi))
 
     async def _search_page(
         self, page: Page, filters: SearchFilters, page_number: int, atraso: float = 0
@@ -290,12 +245,6 @@ class WorkanaAdapter:
             )
 
         if await page.locator(login).count() > 0:
-            raise NotLoggedIn("Workana", self.sel.get("meta", "login_url"))
-
-    async def _assert_logged_in(self, page: Page) -> None:
-        """Checagem isolada de login, para conteúdo já renderizado (testes)."""
-        marker = self.sel.get("meta", "logged_out_marker")
-        if await page.locator(marker).count() > 0:
             raise NotLoggedIn("Workana", self.sel.get("meta", "login_url"))
 
     async def parse_listing(self, page: Page) -> list[LeadRaw]:
@@ -393,7 +342,7 @@ class WorkanaAdapter:
         )
 
     async def fetch_detail(self, lead_url: str) -> LeadDetail:
-        async with browser.session(f"briefing de {lead_url}") as page:
+        async with browser.session(f"briefing de {lead_url}", platform=self.name) as page:
             return await self._read_detail(page, lead_url)
 
     async def _read_detail(self, page: Page, lead_url: str) -> LeadDetail:
@@ -418,7 +367,9 @@ class WorkanaAdapter:
                 await asyncio.sleep(atraso)
             return await self._read_detail(page, url)
 
-        async with browser.session_pages(len(urls), f"{len(urls)} briefings") as pages:
+        async with browser.session_pages(
+            len(urls), f"{len(urls)} briefings", platform=self.name
+        ) as pages:
             resultados = await asyncio.gather(
                 *(
                     um(page, url, i * escalonamento)
@@ -456,7 +407,7 @@ class WorkanaAdapter:
         enquanto o resto do app segue navegando é exatamente o tipo de estado
         concorrente que queremos deixar de produzir.
         """
-        async with browser.session(f"proposta para {draft.lead_url}") as page:
+        async with browser.session(f"proposta para {draft.lead_url}", platform=self.name) as page:
             await self._fill_proposal(page, draft)
             return await self._submit(page)
 
@@ -599,7 +550,7 @@ class WorkanaAdapter:
         por isso é uma operação RARA e explícita (botão nos Ajustes), nunca
         automática.
         """
-        async with browser.session("sincronizar portfólios") as page:
+        async with browser.session("sincronizar portfólios", platform=self.name) as page:
             await self._goto(page, self._form_url(lead_url))
             form_ready = self.sel.chain("proposal", "form_ready")[0]
             await page.locator(form_ready).wait_for(state="visible", timeout=20000)
@@ -628,7 +579,7 @@ class WorkanaAdapter:
         Mesma ressalva de `list_portfolios`: abre um formulário de proposta sem
         propor. Operação rara e sob comando, nunca em laço.
         """
-        async with browser.session("sincronizar anexos") as page:
+        async with browser.session("sincronizar anexos", platform=self.name) as page:
             await self._goto(page, self._form_url(lead_url))
             form_ready = self.sel.chain("proposal", "form_ready")[0]
             await page.locator(form_ready).wait_for(state="visible", timeout=20000)
@@ -860,13 +811,6 @@ class WorkanaAdapter:
             ),
         )
 
-    async def _texto_do_corpo(self, page: Page) -> str:
-        """O texto visível da página, dobrado (minúsculo, sem acento)."""
-        try:
-            return parsing.fold(await page.locator("body").inner_text(timeout=3000))
-        except Exception:
-            return ""
-
     async def _saiu_do_formulario(
         self, page: Page, submit_css: str, url_antes: str
     ) -> bool:
@@ -902,7 +846,7 @@ class WorkanaAdapter:
     # ------------------------------------------------------------------
 
     async def account_info(self) -> AccountInfo:
-        async with browser.session("dados da conta") as page:
+        async with browser.session("dados da conta", platform=self.name) as page:
             await self._goto(page, self.sel.get("account", "dashboard_url"))
             info = AccountInfo()
 

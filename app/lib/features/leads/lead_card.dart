@@ -3,6 +3,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme.dart';
 import '../../models/lead.dart';
+import 'platform_tabs.dart';
 
 /// Como o card se apresenta quando o lead já virou proposta.
 ///
@@ -98,6 +99,17 @@ class LeadCard extends StatelessWidget {
                             ),
                           ),
                         ),
+                        // "NEW" no topo direito: apareceu na varredura mais
+                        // recente. Some na próxima, quando o lead se dispersa
+                        // pela ordem de pontuação normal.
+                        //
+                        // ANTES do selo da fila, e não sobreposto ao canto do
+                        // card: os dois moram no mesmo lado, e um `Positioned`
+                        // no canto colidiria com ele nos leads já enfileirados.
+                        if (lead.isNewBatch) ...[
+                          const SizedBox(width: 10),
+                          const _SeloNovo(),
+                        ],
                         if (naFila != null) ...[
                           const SizedBox(width: 10),
                           _SeloDaFila(estado: naFila),
@@ -105,7 +117,13 @@ class LeadCard extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    _ClasseChip(lead: lead),
+                    Row(
+                      children: [
+                        _ClasseChip(lead: lead),
+                        const SizedBox(width: 10),
+                        PlatformChip(platform: lead.platform),
+                      ],
+                    ),
                     const SizedBox(height: 8),
                     _Signals(lead: lead),
                   ],
@@ -199,6 +217,34 @@ class _SeloDaFila extends StatelessWidget {
       ),
     );
   }
+}
+
+/// "NEW" — apareceu na varredura mais recente desta plataforma.
+///
+/// Vermelho e sólido de propósito: é um sinal de ATENÇÃO momentâneo, não uma
+/// categoria. Some sozinho na varredura seguinte, então não compete por espaço
+/// permanente com a cor do score (que ordena a decisão) nem com os chips de
+/// classe e plataforma (que descrevem o lead).
+class _SeloNovo extends StatelessWidget {
+  const _SeloNovo();
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+    decoration: BoxDecoration(
+      color: AppColors.danger,
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: const Text(
+      'NEW',
+      style: TextStyle(
+        fontSize: 10,
+        fontWeight: FontWeight.w800,
+        letterSpacing: 0.6,
+        color: Colors.white,
+      ),
+    ),
+  );
 }
 
 class _ScoreBadge extends StatelessWidget {

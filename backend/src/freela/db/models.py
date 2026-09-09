@@ -52,16 +52,22 @@ class DealSource(StrEnum):
     que é quem calcula comissão — aqui é só rótulo."""
 
     WORKANA = "workana"
+    UPWORK = "upwork"
     CONTRA = "contra"
     DIRECT = "direct"
     REFERRAL = "referral"
 
 
 class SentMode(StrEnum):
-    """Como a proposta entrou na fila. Permite comparar win-rate depois."""
+    """Como a proposta entrou na fila.
+
+    O `AUTO` perdeu o produtor quando o preparo automático saiu (08/09/2026). O
+    enum fica porque `sent_mode` viaja no payload do outbox para a MoveSet
+    Metrics: mexer num contrato entre apps não era parte daquela limpeza.
+    """
 
     MANUAL = "manual"  # você definiu o preço e enfileirou
-    AUTO = "auto"  # o app enfileirou por regra, com o preço fixo
+    AUTO = "auto"  # legado: o app enfileirava sozinho
 
 
 class ProposalStatus(StrEnum):
@@ -86,6 +92,8 @@ class Platform(SQLModel, table=True):
     name: str = Field(index=True, unique=True)
     #: Comissão da plataforma. NÃO é imposto — o v1 confundia os dois.
     fee_percent: float = 0.0
+    #: Moeda em que esta plataforma anuncia e paga. É o default dos leads dela.
+    currency: str = "BRL"
     active: bool = True
 
 
@@ -107,6 +115,10 @@ class Lead(SQLModel, table=True):
     budget_raw: str = ""
     budget_min: float | None = None
     budget_max: float | None = None
+    #: Moeda deste lead. Nasce da plataforma, mas o adapter pode sobrescrever —
+    #: a Workana publica alguns projetos em dólar, e ler "US$ 500" como reais
+    #: erraria o score e o preço sugerido por um fator de cinco.
+    currency: str = "BRL"
     #: O valor anunciado é POR HORA, não pelo projeto. Nesse caso não faz
     #: sentido propor um valor fechado — o lead vai para revisão manual.
     budget_hourly: bool = False
@@ -146,6 +158,31 @@ class Lead(SQLModel, table=True):
     auto_rejected_reason: str | None = None
 
     first_seen_at: datetime = Field(default_factory=_now, index=True)
+    #: A última vez que este projeto apareceu numa varredura.
+    #:
+    #: Existe por causa do polling. `_discard_untouched` apagava todo lead
+    #: intocado a cada busca e o laço seguinte o recriava — inofensivo quando
+    #: só se busca clicando, destrutivo num ciclo automático: o poll varre UMA
+    #: página e a busca manual varre três, então cada ciclo apagaria o que só
+    #: aparece nas páginas 2 e 3, e a lista encolheria sozinha.
+    #:
+    #: Com este campo o descarte passa a ser por IDADE de última vista, e o
+    #: `id` do lead para de mudar a cada ciclo — um diálogo aberto na tela
+    #: deixa de apontar para uma linha que não existe mais.
+    last_seen_at: datetime | None = Field(default=None, index=True)
+
+    #: Apareceu na varredura MAIS RECENTE desta plataforma.
+    #:
+    #: É o que sustenta o destaque na lista: os novos sobem para o topo e ficam
+    #: marcados até a próxima varredura, que limpa a marca de todos antes de
+    #: marcar os seus. Assim o destaque significa sempre "novo desde a última
+    #: vez que você olhou", e não "novo algum dia".
+    #:
+    #: Poderia ser derivado de `first_seen_at >= início do último ciclo`, mas
+    #: isso exigiria guardar esse instante em algum lugar e mantê-lo em sincronia
+    #: com a varredura. Uma coluna que a própria varredura escreve não pode
+    #: dessincronizar.
+    is_new_batch: bool = Field(default=False, index=True)
     dismissed_at: datetime | None = None
 
 
@@ -154,6 +191,12 @@ class Template(SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     name: str
+    #: A plataforma a que este template pertence. `None` = vale para todas.
+    #:
+    #: Mesmo padrão de `platform_settings`: o template da plataforma vence, e o
+    #: global é o default. Assim a Workana não precisou de linha nenhuma no
+    #: banco quando a Upwork ganhou o texto em inglês dela.
+    platform_id: int | None = Field(default=None, foreign_key="platforms.id")
     service_type: str | None = None
     body: str
     language: str = "pt"
@@ -200,6 +243,11 @@ class Proposal(SQLModel, table=True):
     template_id: int | None = Field(default=None, foreign_key="templates.id")
 
     bid_amount: float
+    #: A moeda do `bid_amount`, CONGELADA no enfileiramento — como
+    #: `score_at_send`. O histórico precisa saber em que moeda o número era,
+    #: independente de o lead ainda existir ou de a plataforma ter mudado de
+    #: configuração depois.
+    currency: str = "BRL"
     message: str
     #: Índices dos portfólios a entregar (os `external_ref` da Workana), que
     #: VOCÊ escolheu ao enfileirar.
@@ -248,6 +296,22 @@ class Proposal(SQLModel, table=True):
     bids_at_send: int | None = None
 
     connects_spent: int = 0
+
+    # --- Campos do formulário da Upwork, congelados no enfileiramento ---
+    #
+    # Congelados como `bid_amount` e `score_at_send`: o ajuste global pode mudar
+    # depois, e o histórico precisa dizer o que ESTA proposta usou.
+    #: "project" | "milestone".
+    payment_mode: str = "project"
+    #: A duração escolhida no formulário. Vazio = não preenchida.
+    project_duration: str = ""
+    #: Lance de boost, em connects. 0 = sem boost, que é a verdade de toda
+    #: proposta já gravada — a Workana não tem leilão.
+    boost_connects: int = 0
+    #: "Schedule a rate increase", das vagas por hora da Upwork. Vazio = não
+    #: propor aumento, que é a verdade de tudo o que já está no banco.
+    rate_increase_every: str = ""
+    rate_increase_percent: str = ""
 
     created_at: datetime = Field(default_factory=_now)
     queued_at: datetime = Field(default_factory=_now, index=True)
