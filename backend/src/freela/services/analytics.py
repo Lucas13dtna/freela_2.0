@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from sqlmodel import Session, select
 
-from freela.db.models import Proposal, ProposalStatus
+from freela.db.models import Lead, Platform, Proposal, ProposalStatus
 
 
 @dataclass(slots=True)
@@ -93,10 +93,21 @@ class AnalyticsData:
     funnel: Funnel = field(default_factory=Funnel)
 
 
-def funnel(session: Session) -> Funnel:
-    enviadas = session.exec(
-        select(Proposal).where(Proposal.status == ProposalStatus.SENT)
-    ).all()
+def funnel(session: Session, platform: str | None = None) -> Funnel:
+    """O funil de todas as plataformas, ou de uma só.
+
+    Por plataforma porque as taxas não se somam com sentido: a Workana envia
+    muito e barato, o Contra é grátis, a Upwork custa connects — uma taxa de
+    vitória misturada não diz onde vale a pena insistir.
+    """
+    stmt = select(Proposal).where(Proposal.status == ProposalStatus.SENT)
+    if platform:
+        stmt = (
+            stmt.join(Lead, Lead.id == Proposal.lead_id)  # type: ignore[arg-type]
+            .join(Platform, Platform.id == Lead.platform_id)  # type: ignore[arg-type]
+            .where(Platform.name == platform)
+        )
+    enviadas = session.exec(stmt).all()
 
     f = Funnel()
     f.sent = len(enviadas)
@@ -122,7 +133,6 @@ def connects_economics(session: Session, platform: str) -> ConnectsEconomics:
     outbox só produz evento em `mark_won`, então lá só existem as propostas que
     VIRARAM contrato. Sem o denominador, não há taxa.
     """
-    from freela.db.models import Lead, Platform
 
     plat = session.exec(select(Platform).where(Platform.name == platform)).first()
     if plat is None:

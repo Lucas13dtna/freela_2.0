@@ -123,6 +123,10 @@ class AttachmentOut(BaseModel):
     #: O que a IA usa para casar o anexo com o briefing. Sem tags, ela só tem o
     #: nome do arquivo para adivinhar.
     tags: list[str] = []
+    #: O TIPO, tirado do nome (`NVS_SAAS.mp4` -> `SAAS`). É por ele que a tela
+    #: marca um grupo inteiro de uma vez e a IA escolhe. A regra fica no
+    #: backend (`services/anexos.py`), e a tela só a consome.
+    suffix: str = ""
 
 
 class TemplateOut(BaseModel):
@@ -269,7 +273,12 @@ class SentOut(BaseModel):
     """
 
     proposals: list[SentProposalOut]
+    #: O funil de TODAS as plataformas somadas.
     funnel: "FunnelOut"
+    #: O mesmo funil, por plataforma — só as que já enviaram alguma coisa.
+    #: As taxas não se somam com sentido (a Workana envia muito e barato, o
+    #: Contra é grátis, a Upwork custa connects), então a tela deixa escolher.
+    funnels_by_platform: dict[str, "FunnelOut"] = {}
     #: A economia das propostas onde elas CUSTAM. `None` nas plataformas em que
     #: a candidatura é barata — mostrar "1 connect por proposta" para a Workana
     #: seria dar ares de métrica a um número fixo.
@@ -357,6 +366,8 @@ class AiAnalysisOut(BaseModel):
     budget_realism: str
     red_flags: list[str] = []
     suggested_portfolio_refs: list[str] = []
+    #: O grupo de anexos escolhido; os nomes abaixo são os arquivos dele.
+    suggested_attachment_suffix: str = ""
     suggested_attachment_names: list[str] = []
     score_adjustment: int = 0
     summary: str = ""

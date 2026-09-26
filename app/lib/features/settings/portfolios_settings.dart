@@ -54,7 +54,7 @@ class _PortfoliosSettingsState extends ConsumerState<PortfoliosSettings> {
           spacing: 8,
           runSpacing: 8,
           children: [
-            for (final plat in const ['workana', 'upwork'])
+            for (final plat in kPlatforms.keys)
               OutlinedButton.icon(
                 onPressed: _sincronizando != null ? null : () => _sync(plat),
                 icon: _sincronizando == plat

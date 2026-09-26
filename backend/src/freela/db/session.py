@@ -132,7 +132,53 @@ def init_db() -> None:
         _migrate_concorrencia_upwork(session)
         _migrate_orcamento_de_connects(session)
         _migrate_recusar_aumento_programado(session)
+        _migrate_contra(session)
         session.commit()
+
+
+def _migrate_contra(session: Session) -> None:
+    """O Contra ganha adapter (24/09/2026): a linha dele deixa de ser só rótulo.
+
+    Ela existia desde a fundação, semeada por `_seed_platforms` SEM moeda — e
+    o default do modelo é BRL. Como a moeda de um lead novo vem da linha da
+    plataforma (`leads._apply_raw`), toda vaga do Contra nasceria em reais
+    com valores em dólar: US$ 3.000/mês exibidos como R$ 3.000. Daí corrigir a
+    LINHA, e não só semear o que falta — `_seed_platforms` nunca atualiza linha
+    existente.
+
+    O resto é o que a Upwork recebeu em três migrações, junto: tabelas de
+    preço vazias (o valor no Contra nem é enviado — fica só como referência
+    sua), textos em inglês sem menção a preço e o template próprio.
+
+    Versionada e sem sobrescrever o que já existe em `platform_settings`.
+    """
+    marcador = session.get(Setting, "contra_v1")
+    if marcador is not None and marcador.value:
+        return
+
+    linha = session.exec(select(Platform).where(Platform.name == "contra")).first()
+    if linha is not None:
+        linha.currency = "USD"
+        linha.fee_percent = 0.0
+        session.add(linha)
+
+    overrides = dict(get_setting(session, "platform_settings") or {})
+    do_contra = dict(overrides.get("contra") or {})
+    do_contra.setdefault("bid_amounts_by_tier", {})
+    do_contra.setdefault("bid_default_amount", 0)
+    do_contra.setdefault("hourly_rates_by_tier", {})
+    do_contra.setdefault("search_pages", 1)
+    do_contra.setdefault("polling_interval_minutes", 15)
+    do_contra.setdefault("proposal_language", "en")
+    do_contra.setdefault("ai_profile", config.CONTRA_AI_PROFILE_EN)
+    do_contra.setdefault("ai_draft_guidance", config.CONTRA_AI_DRAFT_GUIDANCE_EN)
+    overrides["contra"] = do_contra
+    set_setting(session, "platform_settings", overrides)
+
+    _seed_template_da_plataforma(
+        session, "contra", "Contra (English)", config.CONTRA_TEMPLATE_EN
+    )
+    set_setting(session, "contra_v1", True)
 
 
 def _migrate_orcamento_de_connects(session: Session) -> None:
@@ -239,27 +285,38 @@ def _migrate_textos_em_ingles(session: Session) -> None:
 
 
 def _seed_template_da_upwork(session: Session) -> None:
-    """O template em inglês, vinculado à Upwork. Não mexe no template global.
+    _seed_template_da_plataforma(
+        session, "upwork", "Upwork (English)", config.UPWORK_TEMPLATE_EN
+    )
+
+
+def _seed_template_da_plataforma(
+    session: Session, plataforma: str, nome: str, corpo: str
+) -> None:
+    """Um template em inglês, vinculado à plataforma. Não mexe no global.
 
     `active=True` aqui não conflita com o template global ativo: `active_template`
     filtra por plataforma primeiro, e um template com `platform_id` preenchido
     nunca é candidato a global.
+
+    Não cria se a plataforma JÁ TEM qualquer template: um que o Lucas tenha
+    escrito vale mais que a semente.
     """
     from freela.db.models import Template
 
-    upwork = session.exec(select(Platform).where(Platform.name == "upwork")).first()
-    if upwork is None:
+    linha = session.exec(select(Platform).where(Platform.name == plataforma)).first()
+    if linha is None:
         return
     ja = session.exec(
-        select(Template).where(Template.platform_id == upwork.id)
+        select(Template).where(Template.platform_id == linha.id)
     ).first()
     if ja is not None:
         return
     session.add(
         Template(
-            name="Upwork (English)",
-            platform_id=upwork.id,
-            body=config.UPWORK_TEMPLATE_EN,
+            name=nome,
+            platform_id=linha.id,
+            body=corpo,
             language="en",
             active=True,
         )

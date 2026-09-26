@@ -48,6 +48,9 @@ String _dobrar(String s) {
 class _SentSectionState extends ConsumerState<SentSection> {
   final _busca = TextEditingController();
 
+  /// A plataforma do funil mostrado. `null` = todas somadas.
+  String? _plataforma;
+
   @override
   void dispose() {
     _busca.dispose();
@@ -83,7 +86,17 @@ class _SentSectionState extends ConsumerState<SentSection> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _FaixaFunil(funnel: d.funnel),
+            if (d.funnelsByPlatform.length >= 2) ...[
+              _EscolhaDePlataforma(
+                plataformas: d.funnelsByPlatform.keys.toList(),
+                atual: _plataforma,
+                onEscolher: (p) => setState(() => _plataforma = p),
+              ),
+              const SizedBox(height: 8),
+            ],
+            _FaixaFunil(
+              funnel: d.funnelsByPlatform[_plataforma] ?? d.funnel,
+            ),
             if (d.connects != null) ...[
               const SizedBox(height: 8),
               _FaixaConnects(eco: d.connects!),
@@ -228,6 +241,41 @@ class _FaixaConnects extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Qual funil mostrar: todas as plataformas somadas, ou uma delas.
+///
+/// Só aparece com envios em duas plataformas ou mais -- com uma só, "Todas"
+/// e ela são o mesmo número.
+class _EscolhaDePlataforma extends StatelessWidget {
+  final List<String> plataformas;
+  final String? atual;
+  final ValueChanged<String?> onEscolher;
+  const _EscolhaDePlataforma({
+    required this.plataformas,
+    required this.atual,
+    required this.onEscolher,
+  });
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 8,
+    runSpacing: 6,
+    children: [
+      ChoiceChip(
+        label: const Text('Todas'),
+        selected: atual == null,
+        onSelected: (_) => onEscolher(null),
+      ),
+      for (final p in plataformas)
+        ChoiceChip(
+          avatar: Icon(platformInfo(p).icon, size: 16),
+          label: Text(platformInfo(p).label),
+          selected: atual == p,
+          onSelected: (_) => onEscolher(p),
+        ),
+    ],
+  );
 }
 
 /// O funil de conversão.

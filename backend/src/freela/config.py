@@ -770,6 +770,54 @@ UPWORK_TEMPLATE_EN = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Contra — sementes, pelo mesmo mecanismo da Upwork (`_migrate_contra`).
+#
+# A diferença que manda: a candidatura do Contra NÃO TEM VALOR. É só a
+# mensagem (até 1500 caracteres), o link de calendário e até 3 projetos —
+# capturado em 24/09/2026. Um texto que diga "o preço abaixo é um ponto de
+# partida" aponta para um preço que o cliente nunca vê.
+# ---------------------------------------------------------------------------
+
+#: Plataformas cuja candidatura não leva valor. A IA não fala de preço nelas.
+PLATFORMS_WITHOUT_BID_AMOUNT: frozenset[str] = frozenset({"contra"})
+
+#: Limite do editor de mensagem, por plataforma. O Contra corta no limite, e
+#: uma candidatura truncada no meio de uma frase é pior que uma curta.
+PROPOSAL_MAX_CHARS: dict[str, int] = {"contra": 1500}
+
+CONTRA_AI_PROFILE_EN = (
+    "You write job applications for Lucas, a Brazilian motion designer who "
+    "specializes in ANIMATED EXPLAINER VIDEOS for technology companies "
+    "(SaaS, B2B, startups, fintech). He also does corporate/brand videos, "
+    "2D animation and motion graphics, and straightforward editing when the "
+    "job is about volume.\n"
+    "Tone: professional, direct and human — never robotic or template-like. "
+    "Write in the first person, as Lucas. Always in natural American English. "
+    "Goal: a short application, specific to this brief, that shows he actually "
+    "READ the project — not something anyone would recognize as pasted."
+)
+
+CONTRA_AI_DRAFT_GUIDANCE_EN = (
+    "- Keep it short and concrete, framed around the results the video will "
+    "produce for the client.\n"
+    "- Do NOT mention price, rates or budget: a Contra application carries no "
+    "price, and the conversation about value happens after the client replies.\n"
+    "- Open with something specific from THIS brief. Never open with \"I am the "
+    "perfect fit\" or any variation of it."
+)
+
+#: Sem a frase do preço, que o template da Upwork tem: aqui não há preço.
+CONTRA_TEMPLATE_EN = (
+    "Hi %client,\n\n"
+    "I read your brief and this is exactly the kind of project I work on — I "
+    "produce %service for tech companies.\n\n"
+    "Happy to walk you through how I'd approach it — I've linked a few "
+    "projects close to what you described.\n\n"
+    "Lucas"
+)
+
+
 PLATFORM_OVERRIDABLE: frozenset[str] = frozenset(
     {
         # Ritmo da fila: a Upwork precisa ser mais lenta e ter teto menor.

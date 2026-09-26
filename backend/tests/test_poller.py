@@ -261,8 +261,9 @@ class TestSupervisor:
         assert "contra" not in sup.running()
 
     async def test_ignora_plataforma_sem_adapter(self, session):
-        """`contra` e `direct` são RÓTULOS do financeiro, não plataformas
-        automatizadas.
+        """`direct` é RÓTULO do financeiro, não plataforma automatizada — e
+        `99freelas` faz o papel de uma plataforma que ainda não ganhou adapter.
+        (Até 24/09/2026 este papel era do `contra`, que ganhou o dele.)
 
         Encontrado num teste ao vivo (07/09/2026): ligar `polling_enabled` no
         global subia um poller para cada linha ativa de `platforms`, e as sem
@@ -274,10 +275,10 @@ class TestSupervisor:
         valendo: um override gravado à mão numa linha sem adapter não pode
         derrubar o ciclo.
         """
-        session.add(Platform(id=2, name="contra", active=True))
+        session.add(Platform(id=2, name="99freelas", active=True))
         session.add(Platform(id=3, name="direct", active=True))
         set_platform_setting(session, "workana", "polling_enabled", True)
-        set_platform_setting(session, "contra", "polling_enabled", True)
+        set_platform_setting(session, "99freelas", "polling_enabled", True)
         session.commit()
 
         sup = PollerSupervisor()

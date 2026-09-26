@@ -66,7 +66,7 @@ from freela.platforms.base import (
     ProposalDraft,
     SearchFilters,
 )
-from freela.services import ai, analytics, followup, outbox, poller
+from freela.services import ai, analytics, anexos, followup, outbox, poller
 from freela.services import leads as leads_service
 from freela.services import queue as queue_service
 from freela.services import strategy
@@ -190,6 +190,15 @@ def dismiss_lead(lead_id: int, session: Session = Depends(get_session)):
 # ----------------------------------------------------------------------
 
 
+def _funnel_out(f: analytics.Funnel) -> FunnelOut:
+    return FunnelOut(
+        sent=f.sent, replied=f.replied, won=f.won, lost=f.lost, pending=f.pending,
+        lost_auto=f.lost_auto,
+        reply_rate=round(f.reply_rate, 1), win_rate=round(f.win_rate, 1),
+        win_rate_decided=round(f.win_rate_decided, 1),
+    )
+
+
 @router.get("/sent", response_model=SentOut)
 def read_sent(session: Session = Depends(get_session)):
     # A varredura roda AQUI, e não num scheduler, porque não existe scheduler
@@ -200,6 +209,10 @@ def read_sent(session: Session = Depends(get_session)):
     followup.sweep_auto_lost(session)
 
     f = analytics.funnel(session)
+    por_plataforma = {
+        p.name: analytics.funnel(session, p.name)
+        for p in session.exec(select(Platform).order_by(Platform.id)).all()
+    }
     # Só a Upwork: é a única plataforma onde a proposta custa. Na Workana
     # `connects_spent` é 1 fixo, e uma "métrica" sobre um número fixo é ruído.
     eco = analytics.connects_economics(session, "upwork")
@@ -207,12 +220,10 @@ def read_sent(session: Session = Depends(get_session)):
         proposals=[SentProposalOut(**vars(x)) for x in followup.sent_awaiting_outcome(session)],
         # O funil vem junto: é métrica da máquina de propostas, e sem o
         # dashboard ele não teria onde aparecer.
-        funnel=FunnelOut(
-            sent=f.sent, replied=f.replied, won=f.won, lost=f.lost, pending=f.pending,
-            lost_auto=f.lost_auto,
-            reply_rate=round(f.reply_rate, 1), win_rate=round(f.win_rate, 1),
-            win_rate_decided=round(f.win_rate_decided, 1),
-        ),
+        funnel=_funnel_out(f),
+        funnels_by_platform={
+            nome: _funnel_out(fp) for nome, fp in por_plataforma.items() if fp.sent
+        },
         connects=ConnectsOut(
             platform=eco.platform,
             sent=eco.sent,
@@ -706,12 +717,21 @@ def update_portfolio(
     return PortfolioOut(id=p.id, label=p.label, external_ref=p.external_ref, tags=p.tags)  # type: ignore[arg-type]
 
 
+def _attachment_out(p: PortfolioItem) -> AttachmentOut:
+    return AttachmentOut(
+        id=p.id,  # type: ignore[arg-type]
+        filename=p.label,
+        tags=p.tags,
+        suffix=anexos.suffix_of(p.label),
+    )
+
+
 @router.get("/attachments", response_model=list[AttachmentOut])
 def list_attachments(session: Session = Depends(get_session)):
     """Os arquivos de anexo já sincronizados da Workana (por nome)."""
     stmt = select(PortfolioItem).where(PortfolioItem.kind == "attachment")
     return [
-        AttachmentOut(id=p.id, filename=p.label, tags=p.tags)  # type: ignore[arg-type]
+        _attachment_out(p)
         for p in session.exec(stmt).all()
     ]
 
@@ -728,7 +748,7 @@ def update_attachment(
     session.add(p)
     session.commit()
     session.refresh(p)
-    return AttachmentOut(id=p.id, filename=p.label, tags=p.tags)  # type: ignore[arg-type]
+    return _attachment_out(p)
 
 
 @router.post("/attachments/sync", response_model=list[AttachmentOut])
@@ -743,14 +763,22 @@ async def sync_attachments(session: Session = Depends(get_session)):
         await browser.start(offscreen=bool(get_setting(session, "browser_offscreen")))
 
     # Precisa de um formulário de proposta qualquer para abrir o modal — os
-    # anexos são da conta, iguais em todos.
+    # anexos são da conta, iguais em todos. Mas um formulário DA WORKANA: sem o
+    # filtro, o lead mais recente podia ser do Contra ou da Upwork, e o adapter
+    # da Workana abria uma URL de outro site (achado em 24/09/2026).
+    workana = platform_by_name(session, "workana")
     lead = session.exec(
-        select(Lead).where(Lead.url != "").order_by(Lead.first_seen_at.desc())  # type: ignore[union-attr]
+        select(Lead)
+        .where(Lead.url != "", Lead.platform_id == workana.id)
+        .order_by(Lead.first_seen_at.desc())  # type: ignore[union-attr]
     ).first()
     if lead is None:
         raise HTTPException(
             status_code=400,
-            detail="Busque projetos primeiro — preciso de um formulário para ler os anexos.",
+            detail=(
+                "Busque projetos na Workana primeiro — preciso de um formulário "
+                "dela para ler os anexos."
+            ),
         )
 
     try:
@@ -760,15 +788,16 @@ async def sync_attachments(session: Session = Depends(get_session)):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"falha ao ler anexos: {exc}") from exc
 
-    workana = platform_by_name(session, "workana")
-
     # RECONCILIA em vez de recriar: as TAGS que você escreveu à mão são o dado
     # mais caro aqui (a IA depende delas) e um delete-all as apagaria a cada
     # sincronização. Casa pelo nome, que é a identidade real do anexo.
     existentes = {
         p.label: p
         for p in session.exec(
-            select(PortfolioItem).where(PortfolioItem.kind == "attachment")
+            select(PortfolioItem).where(
+                PortfolioItem.kind == "attachment",
+                PortfolioItem.platform_id == workana.id,
+            )
         ).all()
     }
     atuais = set(nomes)
@@ -1200,6 +1229,15 @@ async def check_login(platform: str = "workana", session: Session = Depends(get_
     """Confere se a sessão ainda vale, sem fazer uma busca inteira."""
     if not browser.is_running:
         await browser.start(offscreen=bool(get_setting(session, "browser_offscreen")))
+
+    # O adapter que sabe checar a própria sessão tem a palavra. O Contra é o
+    # caso: o HTML que ele SERVE é a página de log-in mesmo com sessão ativa, e
+    # só o JavaScript troca pela conta — a checagem genérica abaixo, que olha o
+    # marcador de deslogado logo após o `goto`, diria "deslogado" sempre.
+    adapter = leads_service.ADAPTERS.get(platform)
+    checar = getattr(adapter, "is_logged_in", None)
+    if callable(checar):
+        return {"platform": platform, "logged_in": await checar()}
 
     sel = selectors.load(platform)
     ok = await browser.is_logged_in(

@@ -32,9 +32,11 @@ from datetime import datetime
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlmodel import Session, select
 
-from freela.db.models import AiUsage, Lead, PortfolioItem, Proposal
+from freela import config
+from freela.db.models import AiUsage, Lead, Platform, PortfolioItem, Proposal
 from freela.db.session import get_engine, get_platform_setting, get_setting
 from freela.services import estilo, templates
+from freela.services.anexos import group_by_suffix
 from freela.services.money import format_amount
 from freela.services.naming import client_display_name
 from freela.services.strategy import platform_of
@@ -203,8 +205,23 @@ def usage_summary(session: Session) -> UsageSummary:
 # --------------------------------------------------------------------------
 
 
-def _portfolio_catalog(session: Session) -> tuple[list[PortfolioItem], list[PortfolioItem]]:
-    itens = session.exec(select(PortfolioItem)).all()
+def _portfolio_catalog(
+    session: Session, platform: str | None = None
+) -> tuple[list[PortfolioItem], list[PortfolioItem]]:
+    """Portfólios e anexos que a IA pode sugerir — SÓ os da plataforma da vaga.
+
+    Sem o filtro (até 24/09/2026), o catálogo levava as peças das três
+    plataformas, e a IA sugeria para uma vaga do Contra os índices da Workana
+    ("1", "3") e os títulos da Upwork. O diálogo os pré-marcava, e no Contra —
+    teto de 3 projetos — os três primeiros eram todos de fora: a candidatura
+    abria a seleção, não achava nenhum e travava ali, sem enviar.
+    """
+    stmt = select(PortfolioItem)
+    if platform:
+        linha = session.exec(select(Platform).where(Platform.name == platform)).first()
+        if linha is not None:
+            stmt = stmt.where(PortfolioItem.platform_id == linha.id)
+    itens = session.exec(stmt).all()
     portfolios = [i for i in itens if i.kind == "portfolio"]
     anexos = [i for i in itens if i.kind == "attachment"]
     return portfolios, anexos
@@ -231,7 +248,7 @@ def _system_blocks(session: Session, platform: str | None = None) -> list[dict]:
         )
         or ""
     )
-    portfolios, anexos = _portfolio_catalog(session)
+    portfolios, anexos = _portfolio_catalog(session, platform)
 
     linhas = [perfil, "", "CATÁLOGO DE PORTFÓLIOS (ref → título · tags):"]
     if portfolios:
@@ -241,12 +258,21 @@ def _system_blocks(session: Session, platform: str | None = None) -> list[dict]:
     else:
         linhas.append("  (nenhum portfólio cadastrado)")
 
+    # Os anexos vão por GRUPO (o sufixo do nome), que é o que a IA escolhe:
+    # um tipo de trabalho, e não arquivos soltos (24/09/2026). Os nomes ficam
+    # sob cada grupo como contexto; as tags do grupo são a união das dos
+    # arquivos dele.
     linhas.append("")
-    linhas.append("ANEXOS DISPONÍVEIS (nome do arquivo · tags):")
+    linhas.append("GRUPOS DE ANEXOS (sufixo · arquivos · tags):")
     if anexos:
-        for a in anexos:
-            tags = ", ".join(a.tags) if a.tags else "—"
-            linhas.append(f"  - {a.label} · [{tags}]")
+        por_nome = {a.label: a for a in anexos}
+        for sufixo, nomes in group_by_suffix([a.label for a in anexos]).items():
+            tags = list(dict.fromkeys(t for n in nomes for t in por_nome[n].tags))
+            linhas.append(
+                f"  - sufixo={sufixo or '(sem sufixo)'} · {len(nomes)} arquivo(s) · "
+                f"[{', '.join(tags) or '—'}]"
+            )
+            linhas.append(f"      {', '.join(nomes)}")
     else:
         linhas.append("  (nenhum anexo cadastrado)")
 
@@ -288,6 +314,11 @@ class BriefingAnalysis(BaseModel):
     budget_realism: str = Field(description="realista | inflado | baixo | por_hora | desconhecido")
     red_flags: list[str] = Field(default_factory=list)
     suggested_portfolio_refs: list[str] = Field(default_factory=list)
+    #: O GRUPO de anexos escolhido (o sufixo, ex. "SAAS"). É o que o modelo
+    #: devolve; `suggested_attachment_names` é derivado dele pelo backend.
+    suggested_attachment_suffix: str = ""
+    #: Os arquivos do grupo, expandidos por `_so_do_catalogo`. A tela
+    #: pré-marca por aqui, como antes do sufixo existir.
     suggested_attachment_names: list[str] = Field(default_factory=list)
     score_adjustment: int = Field(default=0, description="-20 a +20, ajuste fino no score")
     summary: str = Field(default="", description="1-2 frases sobre o encaixe do lead")
@@ -311,6 +342,16 @@ class BriefingAnalysis(BaseModel):
         if not isinstance(v, list):
             v = [v]
         return [str(x).strip() for x in v if x is not None and str(x).strip()]
+
+    @field_validator("suggested_attachment_suffix", mode="before")
+    @classmethod
+    def _sufixo(cls, v: object) -> str:
+        """Um sufixo só, como texto. O modelo às vezes devolve lista (`["SAAS"]`)
+        mesmo com o schema pedindo string — a mesma família do bug dos refs
+        numéricos. Fica o primeiro."""
+        if isinstance(v, list):
+            v = next((x for x in v if x is not None and str(x).strip()), "")
+        return "" if v is None else str(v).strip()
 
     @field_validator("service_type", "budget_realism", "summary", mode="before")
     @classmethod
@@ -341,13 +382,51 @@ _ANALYSIS_TOOL = {
             },
             "red_flags": {"type": "array", "items": {"type": "string"}},
             "suggested_portfolio_refs": {"type": "array", "items": {"type": "string"}},
-            "suggested_attachment_names": {"type": "array", "items": {"type": "string"}},
+            "suggested_attachment_suffix": {
+                "type": "string",
+                "description": (
+                    "O sufixo de UM grupo de anexos do catálogo (ex.: SAAS). "
+                    "Vazio se o catálogo não tiver anexos."
+                ),
+            },
             "score_adjustment": {"type": "integer"},
             "summary": {"type": "string"},
         },
         "required": ["service_type", "budget_realism", "summary"],
     },
 }
+
+
+def _so_do_catalogo(
+    analysis: BriefingAnalysis,
+    portfolios: list[PortfolioItem],
+    anexos: list[PortfolioItem],
+) -> None:
+    """Descarta sugestões que não existem no catálogo da plataforma.
+
+    O modelo recebe o catálogo certo, mas pode devolver um ref que não está
+    nele (inventado, ou de uma análise anterior). Um ref desconhecido não é
+    inofensivo: o diálogo o pré-marca sem mostrá-lo, e ele ocupa uma vaga do
+    teto de portfólios da plataforma.
+    """
+    refs = {p.external_ref for p in portfolios}
+    fora = [r for r in analysis.suggested_portfolio_refs if r not in refs]
+    if fora:
+        log.info("sugestões fora do catálogo descartadas: %s", fora)
+    analysis.suggested_portfolio_refs = [
+        r for r in analysis.suggested_portfolio_refs if r in refs
+    ]
+
+    # Anexos: o modelo escolhe um GRUPO, e o backend o expande nos arquivos
+    # dele. Um sufixo que não existe (inventado, ou de antes de um renome na
+    # Workana) vira nenhum anexo — nunca um grupo parecido.
+    grupos = group_by_suffix([a.label for a in anexos])
+    sufixo = analysis.suggested_attachment_suffix
+    if sufixo and sufixo not in grupos:
+        log.info("grupo de anexos fora do catálogo descartado: %s", sufixo)
+        sufixo = ""
+    analysis.suggested_attachment_suffix = sufixo
+    analysis.suggested_attachment_names = list(grupos.get(sufixo, [])) if sufixo else []
 
 
 def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
@@ -367,8 +446,11 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
                 "role": "user",
                 "content": (
                     "Analise este briefing e registre a leitura estruturada. "
-                    "Sugira portfólios pelo ref e anexos pelo nome exato do catálogo, "
-                    "só os que realmente casam.\n\n" + _briefing_text(lead)
+                    "Sugira portfólios pelo ref do catálogo, só os que realmente "
+                    "casam. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
+                    "EXATAMENTE UM sufixo — o grupo que mais combina com o "
+                    "briefing — e devolva só o sufixo, nunca nomes de arquivo."
+                    "\n\n" + _briefing_text(lead)
                 ),
             }
         ],
@@ -392,6 +474,8 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
         raise AiUnavailable(
             "A IA devolveu a análise num formato inesperado. Tente de novo."
         ) from e
+
+    _so_do_catalogo(analysis, *_portfolio_catalog(session, platform_of(session, lead)))
 
     # Persiste no lead — a UI mostra o resumo e as sugestões.
     lead.ai_analysis = analysis.model_dump()
@@ -494,25 +578,37 @@ def _posicao_na_faixa(lead: Lead, amount: float) -> str:
 
 def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None) -> str:
     exemplos = _similar_projects(session)
-    linhas = [
-        _briefing_text(lead),
-        "",
-        f"VALOR A PROPOR: {_reais(amount, lead.currency or 'BRL')} "
-        "(ponto de partida, renegociável).",
-        _posicao_na_faixa(lead, amount),
-    ]
+    plataforma = platform_of(session, lead)
+    sem_valor = plataforma in config.PLATFORMS_WITHOUT_BID_AMOUNT
+    linhas = [_briefing_text(lead), ""]
+    if sem_valor:
+        # No Contra a candidatura não tem campo de valor. Dar ao modelo um
+        # "VALOR A PROPOR" o convidaria a citá-lo — e o cliente leria um preço
+        # que não está em lugar nenhum da candidatura.
+        linhas.append(
+            "ESTA CANDIDATURA NÃO LEVA VALOR: não mencione preço, taxa, "
+            "orçamento nem a faixa anunciada. A conversa sobre valor acontece "
+            "depois que o cliente responder."
+        )
+    else:
+        linhas += [
+            f"VALOR A PROPOR: {_reais(amount, lead.currency or 'BRL')} "
+            "(ponto de partida, renegociável).",
+            _posicao_na_faixa(lead, amount),
+        ]
     if exemplos:
         linhas.append("")
         linhas.append("TRABALHOS JÁ FECHADOS (referência de tom e faixa):")
         for titulo, valor in exemplos:
-            linhas.append(f"  - {titulo} · R$ {valor:.0f}")
+            # Sem o valor onde a candidatura não tem preço: um número na
+            # referência é um número que o modelo pode repetir.
+            linhas.append(f"  - {titulo}" if sem_valor else f"  - {titulo} · R$ {valor:.0f}")
     if lead.ai_analysis:
         linhas.append("")
         linhas.append(f"SUA LEITURA PRÉVIA: {json.dumps(lead.ai_analysis, ensure_ascii=False)}")
 
     # Orientações de escrita do Lucas (editáveis nos Ajustes). Vêm por último,
     # logo antes da instrução final, para pesarem mais na redação.
-    plataforma = platform_of(session, lead)
     guia = str(
         (
             get_platform_setting(session, plataforma, "ai_draft_guidance")
@@ -566,6 +662,11 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
             "como está no briefing, nunca outro nome. Lucas é quem ASSINA a "
             "proposta, não o destinatário."
         )
+    limite = config.PROPOSAL_MAX_CHARS.get(plataforma or "")
+    if limite:
+        # O editor corta no limite: uma proposta longa chegaria truncada no
+        # meio de uma frase. A margem é para o modelo, que conta mal.
+        instrucao += f" No máximo {limite - 200} caracteres, contando espaços."
     linhas.append(instrucao)
     return "\n".join(linhas)
 

@@ -5,6 +5,10 @@ class AiAnalysis {
   final List<String> redFlags;
   final List<String> suggestedPortfolioRefs;
   final List<String> suggestedAttachmentNames;
+
+  /// O GRUPO de anexos que a IA escolheu (o sufixo, ex. `SAAS`). Os nomes
+  /// acima sao os arquivos dele, ja expandidos pelo backend.
+  final String suggestedAttachmentSuffix;
   final int scoreAdjustment;
   final String summary;
 
@@ -14,6 +18,7 @@ class AiAnalysis {
     required this.redFlags,
     required this.suggestedPortfolioRefs,
     required this.suggestedAttachmentNames,
+    this.suggestedAttachmentSuffix = '',
     required this.scoreAdjustment,
     required this.summary,
   });
@@ -26,6 +31,8 @@ class AiAnalysis {
         (j['suggested_portfolio_refs'] as List?)?.cast<String>() ?? const [],
     suggestedAttachmentNames:
         (j['suggested_attachment_names'] as List?)?.cast<String>() ?? const [],
+    suggestedAttachmentSuffix:
+        j['suggested_attachment_suffix'] as String? ?? '',
     scoreAdjustment: j['score_adjustment'] as int? ?? 0,
     summary: j['summary'] as String? ?? '',
   );

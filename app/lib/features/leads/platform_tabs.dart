@@ -37,6 +37,13 @@ const kPlatforms = <String, PlatformInfo>{
     bidCurrency: 'connects',
     icon: Icons.public,
   ),
+  // Candidatar-se no Contra não consome saldo nenhum.
+  'contra': (
+    label: 'Contra',
+    currency: 'USD',
+    bidCurrency: '',
+    icon: Icons.handshake_outlined,
+  ),
 };
 
 PlatformInfo platformInfo(String key) =>

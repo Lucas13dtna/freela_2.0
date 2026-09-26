@@ -17,6 +17,7 @@ from freela.api.events import bus
 from freela.db.models import Lead, LeadStatus, Platform, Proposal
 from freela.db.session import platform_by_name
 from freela.platforms.base import LeadRaw, SearchFilters
+from freela.platforms.contra import ContraAdapter
 from freela.platforms.upwork import UpworkAdapter
 from freela.platforms.workana import WorkanaAdapter
 from freela.services.scoring import ScoreInput, score_lead
@@ -24,7 +25,11 @@ from freela.services.strategy import build_score_config
 
 log = logging.getLogger("freela.leads")
 
-ADAPTERS = {"workana": WorkanaAdapter(), "upwork": UpworkAdapter()}
+ADAPTERS = {
+    "workana": WorkanaAdapter(),
+    "upwork": UpworkAdapter(),
+    "contra": ContraAdapter(),
+}
 
 
 def get_adapter(platform: str):

@@ -129,7 +129,12 @@ class _Item extends ConsumerWidget {
   /// de um saldo de 32; na Workana a conexão é barata e sem teto, e um botão a
   /// mais no cartão custaria mais atenção do que economiza. Lista de quem TEM,
   /// como os entregáveis — o padrão é a ausência.
-  bool get _temConferencia => item.leadUrl.contains('upwork.com');
+  ///
+  /// O Contra entra por outro motivo: a candidatura é grátis, mas o adapter é
+  /// novo (24/09/2026) e conferir é o jeito de validar os seletores ao vivo
+  /// sem mandar nada.
+  bool get _temConferencia =>
+      item.leadUrl.contains('upwork.com') || item.leadUrl.contains('contra.com');
 
   /// Reabre o MESMO diálogo de enfileirar, já preenchido.
   ///

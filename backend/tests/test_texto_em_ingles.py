@@ -174,7 +174,7 @@ class TestIdioma:
 
     def test_plataforma_desconhecida_cai_no_global(self, session):
         """Uma plataforma nova não pode escrever em inglês por acidente."""
-        assert templates.language_for(session, "contra") == "pt"
+        assert templates.language_for(session, "99freelas") == "pt"
 
     def test_sem_plataforma_e_portugues(self, session):
         assert templates.language_for(session, None) == "pt"
@@ -262,7 +262,7 @@ class TestEditarPelaTela:
         antes = len(session.exec(select(Template)).all())
 
         templates.ensure_template(session, "workana")
-        templates.ensure_template(session, "contra")
+        templates.ensure_template(session, "99freelas")
         session.commit()
 
         assert len(session.exec(select(Template)).all()) == antes

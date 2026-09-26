@@ -9,6 +9,7 @@ import '../../models/ai.dart';
 import '../../models/lead.dart';
 import '../../models/queue_item.dart';
 import '../../core/money.dart';
+import 'platform_tabs.dart';
 
 /// Enfileirar uma proposta.
 ///
@@ -200,6 +201,15 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
       setState(() => _error = 'Informe um valor válido.');
       return;
     }
+    final limite = _limiteDaMensagem;
+    if (limite != null && _message.text.length > limite) {
+      setState(
+        () => _error =
+            'A mensagem tem ${_message.text.length} caracteres; o limite '
+            'aqui é $limite.',
+      );
+      return;
+    }
     if (_message.text.trim().isEmpty) {
       setState(() => _error = 'A mensagem não pode ficar vazia.');
       return;
@@ -278,12 +288,29 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
   /// As duas, por mecanismos diferentes: na Workana sao cartoes no proprio
   /// formulario, identificados por indice; na Upwork sao os "Profile
   /// highlights", identificados pelo TITULO e limitados a quatro.
+  ///
+  /// No Contra sao os "example projects" da candidatura, tambem pelo TITULO,
+  /// limitados a tres.
   bool get _temPortfolios =>
-      const {'workana', 'upwork'}.contains(widget.lead.platform);
+      const {'workana', 'upwork', 'contra'}.contains(widget.lead.platform);
 
   /// O teto da plataforma. A Upwork diz "select up to four highlights"; a
   /// Workana nao limita.
-  int? get _tetoDePortfolios => widget.lead.platform == 'upwork' ? 4 : null;
+  int? get _tetoDePortfolios => switch (widget.lead.platform) {
+    'upwork' => 4,
+    'contra' => 3,
+    _ => null,
+  };
+
+  /// A candidatura desta plataforma NAO leva valor (o Contra: so mensagem,
+  /// calendario e projetos). O valor continua sendo pedido — e o que vale
+  /// quando voce marca "Ganhei" —, mas o campo diz que o cliente nao o ve.
+  bool get _semValorNoEnvio => widget.lead.platform == 'contra';
+
+  /// O limite do editor da plataforma. O Contra corta em 1500 caracteres, e
+  /// uma candidatura truncada no meio da frase e pior que uma recusada aqui.
+  int? get _limiteDaMensagem =>
+      widget.lead.platform == 'contra' ? 1500 : null;
 
   /// Esta plataforma tem os campos extras de formulário da Upwork?
   ///
@@ -378,7 +405,10 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                   ),
-                  helperText: lead.bidRule.isEmpty || lead.budgetHourly
+                  helperText: _semValorNoEnvio
+                      ? 'O Contra não envia valor: fica só como referência sua '
+                            '(é o que conta no "Ganhei").'
+                      : lead.bidRule.isEmpty || lead.budgetHourly
                       ? null
                       : 'Sugestão pela regra "${lead.bidRule}". Sobrescreva à vontade.',
                   errorText: _error,
@@ -596,10 +626,11 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                   ],
                 ),
                 if (_tetoDePortfolios != null)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 2),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
                     child: Text(
-                      'A Upwork aceita no máximo quatro por proposta.',
+                      '${platformInfo(widget.lead.platform).label} aceita no '
+                      'máximo $_tetoDePortfolios por proposta.',
                       style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
                     ),
                   ),
@@ -917,7 +948,12 @@ class _AttachmentPickerState extends ConsumerState<_AttachmentPicker> {
                       try {
                         await ref.read(apiProvider).syncAttachments();
                         ref.invalidate(attachmentsProvider);
-                      } catch (_) {}
+                      } catch (e) {
+                        // Engolido, o erro sumia: o botão só parava de girar.
+                        ref
+                            .read(activityLogProvider.notifier)
+                            .add('Falha ao sincronizar anexos: $e');
+                      }
                       if (mounted) setState(() => _syncing = false);
                     },
               icon: _syncing
@@ -955,16 +991,53 @@ class _AttachmentPickerState extends ConsumerState<_AttachmentPicker> {
                 style: TextStyle(fontSize: 12, color: AppColors.textMuted),
               );
             }
+            final nomes = [for (final a in all) a.name];
             final filtered = _filter.isEmpty
-                ? all
-                : all
+                ? nomes
+                : nomes
                       .where(
                         (f) => f.toLowerCase().contains(_filter.toLowerCase()),
                       )
                       .toList();
+            // Os GRUPOS, na ordem em que aparecem: um clique marca todos os
+            // arquivos do sufixo. Os chips de arquivo abaixo ficam para o
+            // ajuste fino (desmarcar um do grupo, somar um de fora).
+            final grupos = <String, List<String>>{};
+            for (final a in all) {
+              grupos.putIfAbsent(a.suffix, () => []).add(a.name);
+            }
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final g in grupos.entries)
+                      FilterChip(
+                        avatar: const Icon(Icons.folder_outlined, size: 15),
+                        label: Text(
+                          '${g.key.isEmpty ? 'sem sufixo' : g.key} '
+                          '(${g.value.length})',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        selected: g.value.every(widget.selected.contains),
+                        onSelected: (on) {
+                          for (final nome in g.value) {
+                            widget.onToggle(nome, on);
+                          }
+                        },
+                        selectedColor: AppColors.primary.withValues(
+                          alpha: 0.15,
+                        ),
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
                 SizedBox(
                   height: 38,
                   child: TextField(
@@ -1151,8 +1224,11 @@ class _AiPanel extends StatelessWidget {
                 analysis!.suggestedAttachmentNames.isNotEmpty) ...[
               const SizedBox(height: 8),
               Text(
-                'Sugeriu ${analysis!.suggestedPortfolioRefs.length} portfólio(s) e '
-                '${analysis!.suggestedAttachmentNames.length} anexo(s) — já pré-marcados abaixo.',
+                'Sugeriu ${analysis!.suggestedPortfolioRefs.length} portfólio(s)'
+                '${analysis!.suggestedAttachmentSuffix.isEmpty ? '' : ' e o grupo '
+                          '${analysis!.suggestedAttachmentSuffix} '
+                          '(${analysis!.suggestedAttachmentNames.length} anexo(s))'}'
+                ' — já pré-marcados abaixo.',
                 style: const TextStyle(
                   fontSize: 11.5,
                   color: AppColors.textMuted,

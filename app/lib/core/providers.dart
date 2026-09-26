@@ -19,7 +19,7 @@ final portfoliosProvider = FutureProvider(
 );
 
 /// Seus anexos (por nome), sincronizados da Workana. Para o seletor de envio.
-final attachmentsProvider = FutureProvider<List<String>>(
+final attachmentsProvider = FutureProvider<List<({String name, String suffix})>>(
   (ref) => ref.watch(apiProvider).attachments(),
 );
 

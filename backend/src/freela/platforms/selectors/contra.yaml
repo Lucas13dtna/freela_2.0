@@ -1,0 +1,152 @@
+# Seletores do Contra.
+#
+# ORIGEM: HTML e REDE reais, capturados da conta logada em 24/09/2026 com
+# `scripts/capture_raw.py` e `scripts/capture_network.py`, guardados em
+# `tests/fixtures/contra_*`. Nada aqui é memória do v1 — os ganchos de lá
+# (`data-sentry-component="OpportunityPost"`, `LinkExampleProjectsButton`) não
+# existem mais, e as classes são geradas por build (`bYPztT fanexX`), a doença
+# descrita em `selectors.py`.
+#
+# REGRA DESTE ARQUIVO: `aria-label`, `role`, `name`, `type` e texto visível.
+# Nunca classe.
+#
+# O CONTRA É DIFERENTE DAS OUTRAS DUAS EM UM PONTO QUE MUDA O DESENHO:
+# o feed é montado NO NAVEGADOR, por GraphQL, e os cards não carregam nem link
+# nem id da vaga — são `div[role=button]` que abrem a vaga em aba nova via JS.
+# Por isso a LISTAGEM não é lida do DOM: é lida da resposta que o próprio site
+# recebeu (`api.feed_operation`). O app não chama API nenhuma; ele abre a
+# página como você abriria e escuta o que chegou.
+
+meta:
+  base_url: "https://contra.com"
+  login_url: "https://contra.com/log-in"
+
+  # O formulário de log-in ("Welcome back to Contra").
+  #
+  # ⚠️ NÃO basta procurá-lo logo depois do `goto`: o HTML que o Contra SERVE
+  # para /jobs é a página de log-in MESMO COM SESSÃO ATIVA (`pageId` =
+  # `/src/pages/log-in` em todas as capturas logadas do feed), e só o
+  # JavaScript troca pela lista. Um teste ingênuo diria "deslogado" sempre.
+  # Por isso o marcador positivo abaixo vem PRIMEIRO, e este só vale depois de
+  # a página ter tido tempo de hidratar.
+  logged_out_marker: "input[data-testid='emailAddress'], a[href*='/sign-up?redirectTo']"
+
+  # Barra lateral de quem está logado. Existe no feed E na página da vaga.
+  logged_in_marker: "a[aria-label='Go to My Profile'], [aria-label='user menu button']"
+
+  challenge_markers:
+    - "iframe[src*='recaptcha']"
+    - "iframe[src*='hcaptcha']"
+    - "iframe[src*='turnstile']"
+    - "iframe[title*='challenge']"
+    - "#challenge-running"
+    - "#cf-challenge-running"
+    - "div.g-recaptcha"
+    - "div.h-captcha"
+    - "form#challenge-form"
+  # Nenhum widget-como-campo no formulário de candidatura (capturado vazio e
+  # preenchido): um desafio ali é desafio de verdade.
+  embedded_markers: []
+
+  interstitial_markers:
+    - "iframe[src*='challenges.cloudflare.com']"
+    - "#cf-chl-widget"
+    - "div.cf-browser-verification"
+    - "#challenge-running"
+    - "#cf-challenge-running"
+
+  challenge_texts:
+    - "verifying you are human"
+    - "checking your browser"
+    - "unusual activity"
+    - "unusual traffic"
+    - "are you a robot"
+    - "verificando seu navegador"
+    - "verifique que voce e humano"
+    - "atividade incomum"
+
+  challenge_statuses: [403, 429, 503]
+
+# O feed de vagas. `preset` é o filtro das abas do topo ("For you", "All").
+# Ordenação por mais novas é o padrão da página (a variável `sort: NEWEST` da
+# consulta capturada).
+search_urls:
+  # For You é o padrão, pela mesma decisão da Upwork (24/09/2026): é o recorte
+  # que o próprio Contra faz a partir do perfil.
+  default: "https://contra.com/jobs?preset=FOR_YOU"
+  all: "https://contra.com/jobs?preset=ALL"
+
+# Operações GraphQL que o SITE dispara, pelo nome — é assim que a resposta
+# certa é reconhecida no meio das ~70 requisições de uma visita (analytics,
+# chat, contadores). O nome vai na query string: `/api/?operationName=...`.
+api:
+  # A lista. Vem com 150 vagas numa resposta só (`first: 150`), mais novas
+  # primeiro — o feed For You tinha 162 no total.
+  feed_operation: "JobFeed_jobFeedPaginationQuery"
+  # O envio. A resposta diz `visitorHasApplied: true` quando pegou: é a prova
+  # de sucesso, e não a tela — depois de enviar, o Contra mostra uma
+  # notificação e VOLTA para o feed, então "o formulário sumiu" não distingue
+  # sucesso de uma navegação qualquer.
+  apply_operation: "ApplyToJobModalApplyMutation"
+  job_path: "/opportunity/"
+
+listing:
+  # Só para a checagem de coerência e para esperar a página: os DADOS vêm da
+  # rede. Se a rede trouxer zero e a tela mostrar cards, é o parser que
+  # quebrou — e isso tem que virar erro, não "não há trabalho".
+  card: "[role='button'][aria-label^='View job from']"
+
+detail:
+  # O estado da página vem inteiro no JSON do Vike, com o registro Relay da
+  # vaga: briefing em blocos, orçamento tipado, prazo, cliente.
+  page_context: "script#vike_pageContext"
+  # Plano B, se o JSON um dia faltar: os blocos do briefing renderizados.
+  description:
+    - "main [data-node-type='blockGroup']"
+    - "[data-node-type='blockGroup']"
+  # "Apply" da PÁGINA da vaga (a lista tem um por card; aqui há um só).
+  #
+  # Pelo motor de PAPEL, com nome exato (o `s`) e HABILITADO. `:text-is()` não
+  # casa nada nesta versão do Playwright (medido na fixture), daí o motor de
+  # papel. "Apply" não colide com o "Applied" dos já candidatados (não é
+  # substring dele — Appl-y × Appl-ied), mas o `[disabled=false]` fica: um
+  # "Apply" desabilitado é vaga fechada, e clicar nele seria clicar num botão
+  # morto.
+  apply_button:
+    - "role=button[name='Apply' s][disabled=false]"
+  # O mesmo botão depois da candidatura: desabilitado, com outro texto.
+  applied_button:
+    - "role=button[name='Applied' s][disabled=true]"
+
+proposal:
+  dialog: "[role='dialog'][aria-label='Apply to project']"
+  # O editor BlockNote. Não é textarea: `fill()` não funciona e
+  # `input_value()` não existe — o texto se confere pelo `inner_text`.
+  message:
+    - "[aria-label='Application message'] [contenteditable='true']"
+    - "[role='dialog'] [contenteditable='true'][role='textbox']"
+  # "0/1500" embaixo do editor. O limite também é conferido ANTES de abrir o
+  # formulário, com este número.
+  message_max_chars: 1500
+
+  # Até 3 "example projects". O botão muda de texto depois de linkar alguns
+  # ("Example projects" + as capas) — os dois servem para abrir a seleção.
+  projects_button:
+    - "[role='dialog'] button:has-text('Link Example Projects')"
+    - "[role='dialog'] button:has-text('Example projects')"
+  project_checkbox: "[role='dialog'] [role='checkbox']"
+  # "0/3 selected" — a única confirmação de que o clique pegou: os checkboxes
+  # não expõem `aria-checked`.
+  projects_counter_text: "selected"
+  projects_confirm:
+    - "[role='dialog'] button:has-text('Link Selected Projects')"
+  # O "Back" DA SELEÇÃO — o irmão do botão de confirmar. Há outro "Back" no
+  # cabeçalho do diálogo, que sai do formulário inteiro; por isso pelo irmão,
+  # e não pelo texto.
+  projects_back:
+    - "[role='dialog'] button:has-text('Link Selected Projects') ~ button"
+  max_projects: 3
+
+  submit:
+    - "[role='dialog'][aria-label='Apply to project'] button[type='submit']"
+    - "[role='dialog'] button:has-text('Submit application')"

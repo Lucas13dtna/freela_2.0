@@ -177,6 +177,11 @@ class SentData {
   final List<SentProposal> proposals;
   final Funnel funnel;
 
+  /// O mesmo funil por plataforma -- so as que ja enviaram alguma coisa. As
+  /// taxas nao se somam com sentido: a Workana envia muito e barato, o Contra
+  /// e gratis, a Upwork custa connects.
+  final Map<String, Funnel> funnelsByPlatform;
+
   /// A economia das propostas onde elas CUSTAM. `null` quando nao ha nenhuma
   /// enviada na Upwork -- e so ela, porque na Workana `connects_spent` e 1
   /// fixo e uma metrica sobre um numero fixo e ruido.
@@ -185,6 +190,7 @@ class SentData {
   const SentData({
     required this.proposals,
     required this.funnel,
+    this.funnelsByPlatform = const {},
     this.connects,
   });
 
@@ -195,6 +201,13 @@ class SentData {
     funnel: Funnel.fromJson(
       ((j['funnel'] as Map?) ?? const {}).cast<String, dynamic>(),
     ),
+    funnelsByPlatform: {
+      for (final e
+          in ((j['funnels_by_platform'] as Map?) ?? const {}).entries)
+        e.key as String: Funnel.fromJson(
+          (e.value as Map).cast<String, dynamic>(),
+        ),
+    },
     connects: j['connects'] == null
         ? null
         : ConnectsEconomics.fromJson(

@@ -83,5 +83,6 @@ Future<void> notifyHotLeads({
 String _rotulo(String platform) => switch (platform) {
   'workana' => 'Workana',
   'upwork' => 'Upwork',
+  'contra' => 'Contra',
   _ => platform,
 };

@@ -108,7 +108,24 @@ async def _listar(page) -> None:
         print(f"  [{i}] {titulo:<38} {aba.url[:68]} {marca}")
 
 
-async def _interativo(url: str | None = None) -> int:
+#: Nomes sugeridos por plataforma. Só impressos — a captura não depende deles.
+SUGESTOES = {
+    "upwork": (
+        "  upwork_listing  ·  upwork_job  ·  upwork_connects\n"
+        "  upwork_apply    ·  upwork_apply_questions\n"
+    ),
+    # O Contra mudou desde o v1: as capturas vêm antes de qualquer seletor.
+    # `contra_applied` só existe depois de UM envio feito à mão — é dela que
+    # sai o marcador de sucesso, que o v1 nunca conferiu.
+    "contra": (
+        "  contra_feed          ·  contra_all        ·  contra_job\n"
+        "  contra_apply         ·  contra_apply_projects\n"
+        "  contra_apply_filled  ·  contra_applied    ·  contra_logged_out\n"
+    ),
+}
+
+
+async def _interativo(url: str | None = None, plataforma: str = "upwork") -> int:
     """Login uma vez, capturas quantas quiser."""
     print(
         "\nModo interativo.\n"
@@ -117,9 +134,8 @@ async def _interativo(url: str | None = None) -> int:
         "  · Captura a aba MAIS RECENTE — projeto e proposta abrem em aba nova.\n"
         "  · '?' lista as abas; '2:nome' captura a aba 2.\n"
         "  · ENTER vazio encerra.\n"
-        "\nSugestão de nomes para a Upwork:\n"
-        "  upwork_listing  ·  upwork_job  ·  upwork_connects\n"
-        "  upwork_apply    ·  upwork_apply_questions\n"
+        f"\nSugestão de nomes para a {plataforma.capitalize()}:\n"
+        + SUGESTOES[plataforma]
     )
     capturas = 0
     async with browser.session("captura crua (interativa)") as page:
@@ -165,13 +181,15 @@ async def _interativo(url: str | None = None) -> int:
     return 0
 
 
-async def capture(url: str | None, saida: str | None, pausa: bool, interativo: bool) -> int:
+async def capture(
+    url: str | None, saida: str | None, pausa: bool, interativo: bool, plataforma: str = "upwork"
+) -> int:
     # `offscreen=False` sempre: a janela precisa estar VISÍVEL, porque a
     # premissa deste script é você navegar nela.
     await browser.start(offscreen=False)
     try:
         if interativo or not saida:
-            return await _interativo(url)
+            return await _interativo(url, plataforma)
         return await _capturar_uma(url, saida, pausa)
     finally:
         # O `stop()` é o que faz o Chromium gravar os cookies no disco — sem
@@ -187,8 +205,14 @@ def main() -> int:
     parser.add_argument("--out", help="nome do arquivo (vai para tests/fixtures/ se for nome solto)")
     parser.add_argument("--pause", action="store_true", help="espera ENTER antes de capturar")
     parser.add_argument("-i", "--interactive", action="store_true", help="captura várias em sequência")
+    parser.add_argument(
+        "--platform", choices=sorted(SUGESTOES), default="upwork",
+        help="só muda os nomes sugeridos no modo interativo",
+    )
     args = parser.parse_args()
-    return asyncio.run(capture(args.url, args.out, args.pause, args.interactive))
+    return asyncio.run(
+        capture(args.url, args.out, args.pause, args.interactive, args.platform)
+    )
 
 
 if __name__ == "__main__":

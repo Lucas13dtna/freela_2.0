@@ -50,10 +50,10 @@ class LeadsScreen extends ConsumerWidget {
         const SizedBox(height: 12),
         Expanded(
           child: leads.when(
-            loading: () => const _Busy(),
+            loading: () => _Busy(platform: aba),
             error: (e, _) => e is NotLoggedInException
                 ? _LoginExpired(error: e)
-                : _Error(message: '$e'),
+                : _Error(message: '$e', platform: aba),
             data: (all) {
               // Filtros aplicados AQUI, na tela — instantâneo, sem re-buscar
               // no backend (era o que fazia o slider piscar).
@@ -286,17 +286,18 @@ class _LoginExpiredState extends ConsumerState<_LoginExpired> {
 }
 
 class _Busy extends StatelessWidget {
-  const _Busy();
+  final String platform;
+  const _Busy({required this.platform});
   @override
-  Widget build(BuildContext context) => const Center(
+  Widget build(BuildContext context) => Center(
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        CircularProgressIndicator(),
-        SizedBox(height: 16),
+        const CircularProgressIndicator(),
+        const SizedBox(height: 16),
         Text(
-          'Lendo a Workana...',
-          style: TextStyle(color: AppColors.textMuted),
+          'Lendo a ${platformInfo(platform).label}...',
+          style: const TextStyle(color: AppColors.textMuted),
         ),
         SizedBox(height: 4),
         Text(
@@ -428,7 +429,8 @@ class _Empty extends StatelessWidget {
 /// O v1 mostrava "Fail to Update Projects" e pronto. Aqui o erro diz o que houve.
 class _Error extends StatelessWidget {
   final String message;
-  const _Error({required this.message});
+  final String platform;
+  const _Error({required this.message, required this.platform});
 
   @override
   Widget build(BuildContext context) => Center(
@@ -452,9 +454,10 @@ class _Error extends StatelessWidget {
               style: const TextStyle(color: AppColors.textMuted),
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Se a Workana mudou o layout, o parser para de achar projetos. '
-              'Nesse caso, rode os testes do backend — eles apontam o seletor quebrado.',
+            Text(
+              'Se a ${platformInfo(platform).label} mudou o layout, o parser para '
+              'de achar projetos. Nesse caso, rode os testes do backend — eles '
+              'apontam o seletor quebrado.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12, color: AppColors.textMuted),
             ),

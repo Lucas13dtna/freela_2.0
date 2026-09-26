@@ -40,3 +40,10 @@ backend/build/
 
 # Segredos — a chave da Anthropic nunca entra no repositório
 .env
+
+# Capturas de REDE cruas (`scripts/capture_network.py`). Trazem o que o site
+# mandou durante a visita inteira — inclusive as suas conversas do chat do
+# Contra. Os testes usam só o recorte extraído delas (`contra_feed.json`,
+# `contra_apply_response.json`).
+backend/tests/fixtures/*_net.json
+backend/tests/fixtures/*_net.html

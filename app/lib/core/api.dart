@@ -162,11 +162,19 @@ class Api {
     );
   }
 
-  /// Os arquivos de anexo já sincronizados (só os nomes — para o seletor).
-  Future<List<String>> attachments() async {
+  /// Os arquivos de anexo já sincronizados, com o GRUPO de cada um (o sufixo
+  /// do nome: `NVS_SAAS.mp4` -> `SAAS`) — para o seletor. A regra do sufixo é
+  /// do backend; aqui só se consome.
+  Future<List<({String name, String suffix})>> attachments() async {
     final r = await http.get(_u('/attachments'));
     final data = await _decode(r) as List;
-    return data.map((e) => (e as Map)['filename'] as String).toList();
+    return data.map((e) {
+      final m = (e as Map).cast<String, dynamic>();
+      return (
+        name: m['filename'] as String,
+        suffix: m['suffix'] as String? ?? '',
+      );
+    }).toList();
   }
 
   /// Os anexos completos (id, nome, tags) — para o editor nos Ajustes.
