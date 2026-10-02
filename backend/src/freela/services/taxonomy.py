@@ -66,6 +66,9 @@ class ServiceTier(str, Enum):
     EDITING = "edicao"
     UNKNOWN = "indefinido"
     PERSONAL = "pessoal"
+    #: Não é trabalho de vídeo. Só aparece com o portão de vídeo ligado (ver
+    #: `TaxonomyConfig.require_video`), e vai para o fim do ranking.
+    NON_VIDEO = "nao_video"
 
 
 class Audience(str, Enum):
@@ -94,6 +97,7 @@ TIER_LABELS: dict[ServiceTier, str] = {
     ServiceTier.EDITING: "Edição",
     ServiceTier.UNKNOWN: "Indefinido",
     ServiceTier.PERSONAL: "Pessoal",
+    ServiceTier.NON_VIDEO: "Não é vídeo",
 }
 
 
@@ -106,6 +110,13 @@ class TaxonomyConfig:
     business_terms: list[str] = field(default_factory=list)
     person_terms: list[str] = field(default_factory=list)
     launch_terms: list[str] = field(default_factory=list)
+
+    #: O PORTÃO DE VÍDEO. Ligado só nas plataformas que listam trabalho de
+    #: todo tipo (o Contra): a vaga precisa provar que é vídeo antes de o
+    #: léxico de tipos decidir qualquer coisa. Desligado, nada muda.
+    require_video: bool = False
+    video_title_terms: list[str] = field(default_factory=list)
+    video_role_terms: list[str] = field(default_factory=list)
 
     def terms_for(self, tier: ServiceTier) -> list[str]:
         return self.tier_terms.get(tier.value, [])
@@ -181,9 +192,27 @@ def _first_tier(haystack: str, cfg: TaxonomyConfig) -> tuple[ServiceTier | None,
     return None, []
 
 
+def video_evidence(title: str, skills: list[str] | None, cfg: TaxonomyConfig) -> list[str]:
+    """O que prova que a vaga é de vídeo: termos do TÍTULO, ou o PAPEL PRINCIPAL.
+
+    Título e primeiro papel, e não a descrição: no Contra a listagem não traz
+    descrição, e ela só chega quando a vaga é aberta. Se a descrição contasse,
+    a mesma vaga mudaria de classe depois de "Analisar briefing" — e "we'll
+    discuss it on a video call" bastaria para virar vídeo.
+
+    Só o PRIMEIRO papel porque o Contra enche a lista de papéis acessórios:
+    medido nas vagas reais, "Brand Identity Designer" vinha com "Motion
+    Designer" em segundo lugar.
+    """
+    provas = _term_hits(_normalize(title), cfg.video_title_terms)
+    principal = (skills or [""])[0]
+    provas += [f"papel: {t}" for t in _term_hits(_normalize(principal), cfg.video_role_terms)]
+    return provas
+
+
 def _confidence(wc: WorkClass) -> float:
     """Quanta fé ter nesta classificação. Alimenta a posição na banda."""
-    if wc.tier is ServiceTier.UNKNOWN:
+    if wc.tier in (ServiceTier.UNKNOWN, ServiceTier.NON_VIDEO):
         return 0.2
     c = 0.35
     if wc.from_title:
@@ -236,6 +265,19 @@ def classify_work(
     empresa_lexical = _term_hits(texto, cfg.business_terms)
     audience, audience_terms = classify_audience(contexto_publico, cfg, client_projects_posted)
     launch = bool(_term_hits(texto, cfg.launch_terms))
+
+    # ---- 0. portão de vídeo (só onde ligado) ----
+    # ANTES de tudo: sem isto, "saas" no título bastava para o léxico chamar
+    # de explicativo uma vaga de identidade visual.
+    if cfg.require_video and not video_evidence(title, skills, cfg):
+        wc = WorkClass(
+            tier=ServiceTier.NON_VIDEO,
+            audience=audience,
+            audience_terms=audience_terms,
+            launch_signal=launch,
+        )
+        wc.confidence = _confidence(wc)
+        return wc
 
     # ---- 1. veto pessoal ----
     pessoais = _term_hits(texto, cfg.terms_for(ServiceTier.PERSONAL))

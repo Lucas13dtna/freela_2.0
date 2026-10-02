@@ -369,31 +369,82 @@ class BriefingAnalysis(BaseModel):
         return max(-20, min(20, n))
 
 
-_ANALYSIS_TOOL = {
-    "name": "record_analysis",
-    "description": "Registra a leitura estruturada do briefing.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "service_type": {"type": "string"},
-            "budget_realism": {
-                "type": "string",
-                "enum": ["realista", "inflado", "baixo", "por_hora", "desconhecido"],
-            },
-            "red_flags": {"type": "array", "items": {"type": "string"}},
-            "suggested_portfolio_refs": {"type": "array", "items": {"type": "string"}},
-            "suggested_attachment_suffix": {
-                "type": "string",
-                "description": (
-                    "O sufixo de UM grupo de anexos do catálogo (ex.: SAAS). "
-                    "Vazio se o catálogo não tiver anexos."
-                ),
-            },
-            "score_adjustment": {"type": "integer"},
-            "summary": {"type": "string"},
+#: Quantos portfólios a análise pode sugerir, por plataforma. O Contra aceita
+#: 3 projetos por candidatura e a Upwork 4 highlights; a Workana não limita,
+#: mas uma proposta com tudo marcado não diz nada sobre o que casa com a vaga.
+PORTFOLIO_MAX_SUGERIDOS: dict[str, int] = {"contra": 3, "upwork": 4}
+PORTFOLIO_MAX_SUGERIDOS_PADRAO = 3
+
+#: O formato da análise, como SAÍDA ESTRUTURADA (`output_config.format`).
+#:
+#: Era uma ferramenta forçada (`tool_choice={"type": "tool"}`), e o Claude Opus
+#: 5.5 recusa isso com 400 — "Analisar briefing" virou Internal Server Error
+#: assim que o modelo dos Ajustes passou a ser ele (02/10/2026). A saída
+#: estruturada é o caminho indicado para "quero JSON de volta" e garante JSON
+#: válido contra o schema.
+#:
+#: A ordem das propriedades é a ordem em que o modelo tende a preenchê-las:
+#: portfólios PRIMEIRO, porque escolhê-los é a função principal da análise
+#: (pedido do Lucas em 02/10/2026) e o resto é leitura de apoio.
+_ANALYSIS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "suggested_portfolio_refs": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Refs do catálogo, do MAIS aderente para o menos. Só os que "
+                "provam que o Lucas já fez o que a vaga pede (mesmo formato, "
+                "estilo ou nicho); na dúvida, menos."
+            ),
         },
-        "required": ["service_type", "budget_realism", "summary"],
+        "suggested_attachment_suffix": {
+            "type": "string",
+            "description": (
+                "O sufixo de UM grupo de anexos do catálogo (ex.: SAAS). "
+                "Vazio se o catálogo não tiver anexos."
+            ),
+        },
+        "summary": {
+            "type": "string",
+            "description": (
+                "A ENTREGA esperada, numa frase de no máximo 25 palavras: "
+                "formato, quantidade, duração, prazo — o que constar. Sem "
+                "opinião, sem repetir os pontos de atenção."
+            ),
+        },
+        "red_flags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Inconsistências e pontos de atenção REAIS, no máximo 3, cada "
+                "um com até 12 palavras (ex.: 'Orçamento baixo para 59 vídeos'). "
+                "Vazio se não houver."
+            ),
+        },
+        "service_type": {
+            "type": "string",
+            "description": "Tipo de serviço em 2 a 4 palavras.",
+        },
+        "budget_realism": {
+            "type": "string",
+            "enum": ["realista", "inflado", "baixo", "por_hora", "desconhecido"],
+        },
+        "score_adjustment": {
+            "type": "integer",
+            "description": "Ajuste fino do score, de -20 a +20.",
+        },
     },
+    "required": [
+        "suggested_portfolio_refs",
+        "suggested_attachment_suffix",
+        "summary",
+        "red_flags",
+        "service_type",
+        "budget_realism",
+        "score_adjustment",
+    ],
+    "additionalProperties": False,
 }
 
 
@@ -429,43 +480,73 @@ def _so_do_catalogo(
     analysis.suggested_attachment_names = list(grupos.get(sufixo, [])) if sufixo else []
 
 
+#: Quantos pontos de atenção a tela mostra. O schema pede no máximo 3, mas o
+#: modelo descumpre limites em silêncio (ver `draft_max_chars`).
+RED_FLAGS_MAX = 3
+
+
+def _aparar(analysis: BriefingAnalysis, teto_portfolios: int) -> None:
+    """Corta no código o que o pedido ao modelo só recomenda.
+
+    Depois de `_so_do_catalogo`: o teto conta os refs que EXISTEM, então um
+    ref inventado no topo não rouba a vaga de um real. A ordem do modelo é
+    por aderência, então os primeiros são os que ficam.
+    """
+    analysis.suggested_portfolio_refs = analysis.suggested_portfolio_refs[:teto_portfolios]
+    analysis.red_flags = analysis.red_flags[:RED_FLAGS_MAX]
+
+
 def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
     if not is_available(session):
         raise AiUnavailable(unavailable_reason(session) or "IA indisponível.")
 
     client = _client(session)
     model = _model(session)
+    plataforma = platform_of(session, lead)
+    teto = PORTFOLIO_MAX_SUGERIDOS.get(plataforma or "", PORTFOLIO_MAX_SUGERIDOS_PADRAO)
     resp = client.messages.create(
         model=model,
-        max_tokens=1024,
-        system=_system_blocks(session, platform_of(session, lead)),
-        tools=[_ANALYSIS_TOOL],
-        tool_choice={"type": "tool", "name": "record_analysis"},
+        # Folgado de propósito: nos modelos atuais o raciocínio é sempre
+        # ligado e gasta deste mesmo teto. Com 1024, uma análise que pensasse
+        # um pouco mais seria cortada antes de fechar o JSON.
+        max_tokens=8000,
+        system=_system_blocks(session, plataforma),
+        output_config={"format": {"type": "json_schema", "schema": _ANALYSIS_SCHEMA}},
         messages=[
             {
                 "role": "user",
                 "content": (
-                    "Analise este briefing e registre a leitura estruturada. "
-                    "Sugira portfólios pelo ref do catálogo, só os que realmente "
-                    "casam. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
+                    "Leia este briefing e registre a análise.\n"
+                    "1. PRINCIPAL — portfólios: escolha pelo ref do catálogo os "
+                    f"que mais provam experiência no que a vaga pede, no máximo "
+                    f"{teto}, do mais aderente para o menos. Prefira o mesmo "
+                    "formato e nicho a um trabalho só bonito.\n"
+                    "2. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
                     "EXATAMENTE UM sufixo — o grupo que mais combina com o "
-                    "briefing — e devolva só o sufixo, nunca nomes de arquivo."
-                    "\n\n" + _briefing_text(lead)
+                    "briefing — e devolva só o sufixo, nunca nomes de arquivo.\n"
+                    "3. Texto curto e objetivo: o resumo diz só a ENTREGA "
+                    "esperada; os pontos de atenção são frases curtas, só os "
+                    "que mudam a decisão de propor ou o preço.\n\n"
+                    + _briefing_text(lead)
                 ),
             }
         ],
     )
     _record(session, "analysis", model, resp.usage, lead.id)
 
-    dados: dict = {}
-    for bloco in resp.content:
-        if getattr(bloco, "type", None) == "tool_use":
-            dados = bloco.input  # type: ignore[assignment]
-            break
-
     # A chamada já foi PAGA neste ponto (o usage está gravado). Se a resposta
     # vier fora do formato, devolve um erro explicado — não um 500 opaco.
-    if not dados:
+    if resp.stop_reason == "refusal":
+        raise AiUnavailable("A IA recusou analisar este briefing.")
+    if resp.stop_reason == "max_tokens":
+        raise AiUnavailable("A análise passou do limite de tamanho. Tente de novo.")
+    texto = next((b.text for b in resp.content if getattr(b, "type", None) == "text"), "")
+    try:
+        dados = json.loads(texto) if texto else {}
+    except ValueError:
+        log.warning("análise não é JSON: %r", texto[:500])
+        dados = {}
+    if not isinstance(dados, dict) or not dados:
         raise AiUnavailable("A IA não devolveu uma análise estruturada. Tente de novo.")
     try:
         analysis = BriefingAnalysis.model_validate(dados)
@@ -475,7 +556,8 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
             "A IA devolveu a análise num formato inesperado. Tente de novo."
         ) from e
 
-    _so_do_catalogo(analysis, *_portfolio_catalog(session, platform_of(session, lead)))
+    _so_do_catalogo(analysis, *_portfolio_catalog(session, plataforma))
+    _aparar(analysis, teto)
 
     # Persiste no lead — a UI mostra o resumo e as sugestões.
     lead.ai_analysis = analysis.model_dump()
@@ -644,7 +726,7 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
 
     instrucao = (
         "Escreva APENAS o texto da proposta, pronto para colar. Sem assunto, sem "
-        "assinatura, sem placeholders. Curta (um ou dois parágrafos). "
+        "assinatura, sem placeholders. "
         # A trava: as ORIENTAÇÕES DE ESCRITA autorizam mencionar que a proposta
         # está acima da faixa, e essa autorização soa como afirmação. Ela só vale
         # quando a POSIÇÃO DA PROPOSTA de fato disser isso — o fato manda na
@@ -662,13 +744,47 @@ def _draft_prompt(session: Session, lead: Lead, amount: float, extra: str | None
             "como está no briefing, nunca outro nome. Lucas é quem ASSINA a "
             "proposta, não o destinatário."
         )
-    limite = config.PROPOSAL_MAX_CHARS.get(plataforma or "")
-    if limite:
-        # O editor corta no limite: uma proposta longa chegaria truncada no
-        # meio de uma frase. A margem é para o modelo, que conta mal.
-        instrucao += f" No máximo {limite - 200} caracteres, contando espaços."
     linhas.append(instrucao)
+
+    # O TAMANHO, por último e sozinho numa linha: é a instrução que o modelo
+    # mais desobedecia. Escrito no meio das orientações ("no máximo 700
+    # caracteres"), saía com 750 a 1.150 (medido em 02/10/2026) — e a linha
+    # final ainda dizia só "curta (um ou dois parágrafos)" e, no Contra,
+    # "no máximo 1300", contradizendo o limite dele.
+    limite = draft_max_chars(session, plataforma)
+    if limite:
+        palavras = max(20, limite // 6)
+        linhas.append("")
+        linhas.append(
+            f"TAMANHO (obrigatório, vence qualquer outra orientação): no máximo "
+            f"{limite} caracteres contando espaços — cerca de {palavras} palavras, "
+            "em no máximo dois parágrafos curtos. Se o conteúdo não couber, corte "
+            "o que for menos importante; nunca passe do limite."
+        )
+    else:
+        linhas.append("Curta (um ou dois parágrafos).")
     return "\n".join(linhas)
+
+
+def draft_max_chars(session: Session, plataforma: str | None) -> int:
+    """O teto de caracteres da redação para a plataforma; 0 = sem teto.
+
+    O menor entre o ajuste do Lucas (`ai_draft_max_chars`) e o teto do editor
+    da plataforma (`PROPOSAL_MAX_CHARS`, com 200 de margem: o editor corta no
+    limite e o modelo conta mal). O diálogo usa o MESMO número no contador.
+    """
+    valor = (
+        get_platform_setting(session, plataforma, "ai_draft_max_chars")
+        if plataforma
+        else get_setting(session, "ai_draft_max_chars")
+    )
+    try:
+        escolhido = max(0, int(valor or 0))
+    except (TypeError, ValueError):
+        escolhido = 0
+    editor = config.PROPOSAL_MAX_CHARS.get(plataforma or "")
+    tetos = [t for t in (escolhido, editor - 200 if editor else 0) if t > 0]
+    return min(tetos) if tetos else 0
 
 
 def draft_proposal_stream(lead_id: int, amount: float, extra: str | None = None) -> Iterator[str]:
@@ -688,7 +804,10 @@ def draft_proposal_stream(lead_id: int, amount: float, extra: str | None = None)
         model = _model(session)
         with client.messages.stream(
             model=model,
-            max_tokens=1200,
+            # Folgado: o raciocínio dos modelos atuais é sempre ligado e gasta
+            # deste teto. O TAMANHO da proposta é controlado no prompt
+            # (`draft_max_chars`), não aqui — cortar aqui truncaria a frase.
+            max_tokens=8000,
             system=_system_blocks(session, platform_of(session, lead)),
             messages=[{"role": "user", "content": _draft_prompt(session, lead, amount, extra)}],
         ) as stream:

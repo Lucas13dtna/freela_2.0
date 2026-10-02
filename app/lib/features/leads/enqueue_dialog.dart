@@ -192,12 +192,16 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
   bool get _editando => widget.editando != null;
 
   Future<void> _enqueue() async {
-    final valor = double.tryParse(_price.text.replaceAll(',', '.'));
+    // No Contra a candidatura não tem campo de valor, e o diálogo não o pede:
+    // vai 0 (ou o que já estava gravado, ao editar uma antiga).
+    final valor = _semValorNoEnvio
+        ? (widget.editando?.bidAmount ?? 0)
+        : double.tryParse(_price.text.replaceAll(',', '.'));
     // Exigido nos dois casos. A isenção que havia aqui era para o "aguardando
     // seu valor", que saiu com o preparo automático: uma proposta na fila é uma
     // proposta que VAI SAIR, e salvar uma edição sem valor a deixaria sair por
     // zero.
-    if (valor == null || valor <= 0) {
+    if (valor == null || (valor <= 0 && !_semValorNoEnvio)) {
       setState(() => _error = 'Informe um valor válido.');
       return;
     }
@@ -269,6 +273,8 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
         content: Text(
           _editando
               ? 'Proposta atualizada. Ela continua na fila.'
+              : _semValorNoEnvio
+              ? 'Candidatura enfileirada.'
               : 'Enfileirado por ${formatMoney(valor, widget.lead.currency)}.',
         ),
       ),
@@ -303,14 +309,37 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
   };
 
   /// A candidatura desta plataforma NAO leva valor (o Contra: so mensagem,
-  /// calendario e projetos). O valor continua sendo pedido — e o que vale
-  /// quando voce marca "Ganhei" —, mas o campo diz que o cliente nao o ve.
+  /// calendario e projetos). O diálogo nem mostra o campo — pedido do Lucas
+  /// em 02/10/2026: um valor que o cliente não vê é um campo a mais para
+  /// preencher à toa. O valor real entra depois, no "Ganhei".
   bool get _semValorNoEnvio => widget.lead.platform == 'contra';
 
   /// O limite do editor da plataforma. O Contra corta em 1500 caracteres, e
   /// uma candidatura truncada no meio da frase e pior que uma recusada aqui.
-  int? get _limiteDaMensagem =>
-      widget.lead.platform == 'contra' ? 1500 : null;
+  int? get _limiteDaMensagem => widget.lead.platform == 'contra' ? 1500 : null;
+
+  /// O tamanho que a IA tem ordem de respeitar — o MESMO número de
+  /// `ai.draft_max_chars` no backend: o ajuste da plataforma, senão o global,
+  /// e no Contra nunca acima do editor (1500 - 200 de margem). Não bloqueia o
+  /// envio: é a meta, e o contador mostra quando a redação passou dela.
+  int? get _tamanhoAlvo {
+    final s = ref.watch(settingsProvider).value;
+    if (s == null) return null;
+    final over =
+        ((s['platform_settings'] as Map?)?[widget.lead.platform] as Map?) ??
+        const {};
+    final bruto = over.containsKey('ai_draft_max_chars')
+        ? over['ai_draft_max_chars']
+        : s['ai_draft_max_chars'];
+    final escolhido = (bruto as num?)?.toInt() ?? 0;
+    final editor = _limiteDaMensagem;
+    final tetos = [
+      if (escolhido > 0) escolhido,
+      if (editor != null) editor - 200,
+    ];
+    if (tetos.isEmpty) return null;
+    return tetos.reduce((a, b) => a < b ? a : b);
+  }
 
   /// Esta plataforma tem os campos extras de formulário da Upwork?
   ///
@@ -372,66 +401,71 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
               ),
               const SizedBox(height: 20),
 
-              // Trabalho cotado POR HORA: um valor fechado não se aplica. O app
-              // se recusa a sugerir e avisa, em vez de chutar um número.
-              if (lead.budgetHourly) ...[
-                _Warning(
-                  icon: Icons.schedule,
-                  color: AppColors.warning,
-                  text:
-                      lead.bidReviewReason ??
-                      'Este projeto foi cotado POR HORA. Um valor fechado não se '
-                          'aplica — decida o valor você mesmo.',
-                ),
-                const SizedBox(height: 16),
-              ],
-
-              const Text(
-                'Valor da proposta',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _price,
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+              if (!_semValorNoEnvio) ...[
+                // Trabalho cotado POR HORA: um valor fechado não se aplica. O app
+                // se recusa a sugerir e avisa, em vez de chutar um número.
+                if (lead.budgetHourly) ...[
+                  _Warning(
+                    icon: Icons.schedule,
+                    color: AppColors.warning,
+                    text:
+                        lead.bidReviewReason ??
+                        'Este projeto foi cotado POR HORA. Um valor fechado não se '
+                            'aplica — decida o valor você mesmo.',
+                  ),
+                  const SizedBox(height: 16),
                 ],
-                onSubmitted: (_) => _enqueue(),
-                decoration: InputDecoration(
-                  prefixText: moneyPrefix(widget.lead.currency),
-                  prefixStyle: const TextStyle(
+
+                const Text(
+                  'Valor da proposta',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _price,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+                  ],
+                  onSubmitted: (_) => _enqueue(),
+                  decoration: InputDecoration(
+                    prefixText: moneyPrefix(widget.lead.currency),
+                    prefixStyle: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    helperText: lead.bidRule.isEmpty || lead.budgetHourly
+                        ? null
+                        : 'Sugestão pela regra "${lead.bidRule}". Sobrescreva à vontade.',
+                    errorText: _error,
+                  ),
+                  style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
                   ),
-                  helperText: _semValorNoEnvio
-                      ? 'O Contra não envia valor: fica só como referência sua '
-                            '(é o que conta no "Ganhei").'
-                      : lead.bidRule.isEmpty || lead.budgetHourly
-                      ? null
-                      : 'Sugestão pela regra "${lead.bidRule}". Sobrescreva à vontade.',
-                  errorText: _error,
                 ),
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
 
-              // Propor acima da faixa NÃO é um erro — é o posicionamento.
-              if (lead.bidAboveAnnounced && !lead.budgetHourly) ...[
-                const SizedBox(height: 12),
-                _Warning(
-                  icon: Icons.trending_up,
-                  color: AppColors.highlight,
-                  text:
-                      'Acima da faixa anunciada (${lead.budgetRaw}). '
-                      'É proposital em trabalho premium: quem não pode pagar se '
-                      'auto-elimina.',
-                ),
+                // Propor acima da faixa NÃO é um erro — é o posicionamento.
+                if (lead.bidAboveAnnounced && !lead.budgetHourly) ...[
+                  const SizedBox(height: 12),
+                  _Warning(
+                    icon: Icons.trending_up,
+                    color: AppColors.highlight,
+                    text:
+                        'Acima da faixa anunciada (${lead.budgetRaw}). '
+                        'É proposital em trabalho premium: quem não pode pagar se '
+                        'auto-elimina.',
+                  ),
+                ],
               ],
 
+              if (_error != null && _semValorNoEnvio) ...[
+                Text(
+                  _error!,
+                  style: const TextStyle(fontSize: 12, color: AppColors.danger),
+                ),
+              ],
               const SizedBox(height: 20),
               Row(
                 children: [
@@ -483,6 +517,11 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                       'Esta é a mensagem exata que o cliente vai receber. Edite à vontade.',
                 ),
               ),
+              _ContadorDeCaracteres(
+                controller: _message,
+                alvo: _tamanhoAlvo,
+                drafting: _drafting,
+              ),
 
               // Portfólios e anexos são conceitos da WORKANA, não do app.
               //
@@ -513,17 +552,24 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                         isDense: true,
                         decoration: const InputDecoration(
                           labelText: 'Como receber',
-                          helperText: 'O site abre em marcos; o app usa projeto.',
+                          helperText:
+                              'O site abre em marcos; o app usa projeto.',
                           helperMaxLines: 2,
                         ),
                         items: const [
                           DropdownMenuItem(
                             value: 'project',
-                            child: Text('Por projeto', style: TextStyle(fontSize: 13)),
+                            child: Text(
+                              'Por projeto',
+                              style: TextStyle(fontSize: 13),
+                            ),
                           ),
                           DropdownMenuItem(
                             value: 'milestone',
-                            child: Text('Por marcos', style: TextStyle(fontSize: 13)),
+                            child: Text(
+                              'Por marcos',
+                              style: TextStyle(fontSize: 13),
+                            ),
                           ),
                         ],
                         onChanged: (v) =>
@@ -559,7 +605,10 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                           for (final d in _duracoes)
                             DropdownMenuItem(
                               value: d,
-                              child: Text(d, style: const TextStyle(fontSize: 13)),
+                              child: Text(
+                                d,
+                                style: const TextStyle(fontSize: 13),
+                              ),
                             ),
                         ],
                         onChanged: (v) => setState(() => _duration = v),
@@ -631,7 +680,10 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
                     child: Text(
                       '${platformInfo(widget.lead.platform).label} aceita no '
                       'máximo $_tetoDePortfolios por proposta.',
-                      style: TextStyle(fontSize: 11.5, color: AppColors.textMuted),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.textMuted,
+                      ),
                     ),
                   ),
                 const SizedBox(height: 8),
@@ -1197,12 +1249,37 @@ class _AiPanel extends StatelessWidget {
               ),
             ),
           if (analysis != null) ...[
+            // Os portfólios PRIMEIRO: escolhê-los é a função principal da
+            // análise. O resto é leitura de apoio, curta.
             const SizedBox(height: 6),
             Text(
-              analysis!.summary,
+              analysis!.suggestedPortfolioRefs.isEmpty &&
+                      analysis!.suggestedAttachmentNames.isEmpty
+                  ? 'Nenhum portfólio do catálogo casa com esta vaga.'
+                  : 'Sugeriu ${analysis!.suggestedPortfolioRefs.length} portfólio(s)'
+                        '${analysis!.suggestedAttachmentSuffix.isEmpty ? '' : ' e o grupo '
+                                  '${analysis!.suggestedAttachmentSuffix} '
+                                  '(${analysis!.suggestedAttachmentNames.length} anexo(s))'}'
+                        ' — já pré-marcados abaixo.',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text.rich(
+              TextSpan(
+                children: [
+                  const TextSpan(
+                    text: 'Entrega: ',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  TextSpan(text: analysis!.summary),
+                ],
+              ),
               style: const TextStyle(fontSize: 12.5, height: 1.4),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -1216,25 +1293,35 @@ class _AiPanel extends StatelessWidget {
                       _realism[analysis!.budgetRealism]?.$2 ??
                       AppColors.textMuted,
                 ),
-                for (final flag in analysis!.redFlags)
-                  _Pill(text: '⚠ $flag', color: AppColors.danger),
               ],
             ),
-            if (analysis!.suggestedPortfolioRefs.isNotEmpty ||
-                analysis!.suggestedAttachmentNames.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Sugeriu ${analysis!.suggestedPortfolioRefs.length} portfólio(s)'
-                '${analysis!.suggestedAttachmentSuffix.isEmpty ? '' : ' e o grupo '
-                          '${analysis!.suggestedAttachmentSuffix} '
-                          '(${analysis!.suggestedAttachmentNames.length} anexo(s))'}'
-                ' — já pré-marcados abaixo.',
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  color: AppColors.textMuted,
+            // Pontos de atenção em lista, não em pílulas: são frases, e uma
+            // frase numa pílula quebra em pedaços ilegíveis.
+            for (final flag in analysis!.redFlags)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.warning_amber_rounded,
+                      size: 15,
+                      color: AppColors.danger,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        flag,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.35,
+                          color: AppColors.danger,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
           ],
         ],
       ),
@@ -1263,6 +1350,61 @@ class _Pill extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// "640 / 700 caracteres" sob a mensagem, em vermelho quando passa da meta.
+///
+/// Existe porque a IA desobedecia o tamanho em silêncio (750 a 1.150
+/// caracteres contra 700 pedidos, medido em 02/10/2026) e nada na tela
+/// mostrava. Escuta o controller: reconstrói só esta linha a cada pedaço do
+/// streaming, não o diálogo.
+class _ContadorDeCaracteres extends StatelessWidget {
+  final TextEditingController controller;
+  final int? alvo;
+  final bool drafting;
+  const _ContadorDeCaracteres({
+    required this.controller,
+    required this.alvo,
+    required this.drafting,
+  });
+
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: controller,
+        builder: (context, valor, _) {
+          final n = valor.text.length;
+          final passou = alvo != null && n > alvo! && !drafting;
+          return Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Row(
+              children: [
+                if (passou)
+                  Expanded(
+                    child: Text(
+                      'Passou do tamanho definido nos Ajustes em ${n - alvo!} '
+                      'caracteres. Encurte, ou redija de novo.',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.danger,
+                      ),
+                    ),
+                  )
+                else
+                  const Spacer(),
+                Text(
+                  alvo == null ? '$n caracteres' : '$n / $alvo caracteres',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: passou ? AppColors.danger : AppColors.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      );
 }
 
 class _Warning extends StatelessWidget {

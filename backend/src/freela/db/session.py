@@ -133,7 +133,54 @@ def init_db() -> None:
         _migrate_orcamento_de_connects(session)
         _migrate_recusar_aumento_programado(session)
         _migrate_contra(session)
+        _migrate_banda_nao_video(session)
+        _migrate_idade_contra(session)
         session.commit()
+
+
+def _migrate_idade_contra(session: Session) -> None:
+    """O Contra passa a descontar vagas velhas (02/10/2026).
+
+    O Contra mostra vagas de semanas — 78 de 146 tinham mais de 14 dias — e o
+    frescor só reordena dentro da banda: um explicativo de um mês seguia no
+    topo. Até 40 pontos fora do total, nada até 3 dias, cheio a partir de 21.
+    Medido no banco do dia: as vagas de vídeo de 1-4 dias passam à frente das
+    de motion de 15-28 dias, que caem para 12-26.
+
+    Versionada e com `setdefault`: se ele já calibrou, não encosta.
+    """
+    marcador = session.get(Setting, "idade_contra_v1")
+    if marcador is not None and marcador.value:
+        return
+    overrides = dict(get_setting(session, "platform_settings") or {})
+    do_contra = dict(overrides.get("contra") or {})
+    do_contra.setdefault("score_age_penalty", 40.0)
+    do_contra.setdefault("score_age_grace_days", 3.0)
+    do_contra.setdefault("score_age_full_days", 21.0)
+    overrides["contra"] = do_contra
+    set_setting(session, "platform_settings", overrides)
+    set_setting(session, "idade_contra_v1", True)
+
+
+def _migrate_banda_nao_video(session: Session) -> None:
+    """As bandas do tipo `nao_video`, o fundo do ranking do Contra (01/10/2026).
+
+    `score_bands` é uma setting só, gravada no banco na primeira execução —
+    `_seed_settings` não acrescenta chave nova a ela. Sem esta migração, o tipo
+    novo cairia em `FALLBACK_BAND` (26-40): logo e site ficariam ACIMA da edição
+    de vídeo, exatamente o que o tipo existe para impedir.
+
+    `setdefault`: uma banda que o Lucas já tenha ajustado à mão não é tocada.
+    """
+    marcador = session.get(Setting, "banda_nao_video_v1")
+    if marcador is not None and marcador.value:
+        return
+    bandas = dict(get_setting(session, "score_bands") or {})
+    for chave, faixa in config.DEFAULT_SETTINGS["score_bands"].items():
+        if chave.startswith("nao_video:"):
+            bandas.setdefault(chave, faixa)
+    set_setting(session, "score_bands", bandas)
+    set_setting(session, "banda_nao_video_v1", True)
 
 
 def _migrate_contra(session: Session) -> None:

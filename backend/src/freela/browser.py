@@ -137,7 +137,20 @@ def launch_kwargs(headless: bool = False, offscreen: bool = False) -> dict:
         # Sem `locale`/`timezone_id`: o Chrome da máquina já é pt-BR e
         # America/Sao_Paulo, e o override quebrava `navigator.languages`.
         # Ver o bloco acima.
-        "args": ["--no-first-run", "--no-default-browser-check"],
+        "args": [
+            "--no-first-run",
+            "--no-default-browser-check",
+            # Sem estas duas, a janela MINIMIZADA para de gerar quadros depois
+            # de ~10s (medido em 02/10/2026, Chrome 154): a página segue
+            # "visible", mas cada evento de mouse espera ~1s por um quadro e um
+            # `human_click` passava de 0,5s para ~13s. O envio arrastava por
+            # minutos e o Turnstile estourava os 20s e chamava o Lucas. Com
+            # elas, o clique volta a ~0,45s minimizado, e o
+            # `requestAnimationFrame` visível segue em ~60/s (sem rAF
+            # destravado, que seria observável).
+            "--disable-gpu-vsync",
+            "--disable-frame-rate-limit",
+        ],
     }
 
 
@@ -184,10 +197,13 @@ def _comandar_janelas_do_perfil(comando: int) -> int:
 
     A automação também não sofre: rolagem, clique (`isTrusted: true`), digitação
     e `bounding_box` funcionam minimizados, e `setInterval` mantém a cadência
-    (20 disparos em 1s). O ÚNICO efeito medido é o `requestAnimationFrame`, que
-    cai para ~2 quadros por segundo — nada que usemos, mas anotado aqui porque é
-    a única incoerência observável: uma página que se declara "visible" e
-    entrega 2fps. Se algum dia isso virar sinal, o remédio é não esconder.
+    (20 disparos em 1s).
+
+    **Revisto em 02/10/2026 (Chrome 154): a premissa acima deixou de valer.**
+    Depois de ~10s minimizada, a janela cai para ~1 quadro por segundo, e o
+    Playwright espera um quadro a cada evento de mouse: clique ~2s, cada passo
+    do `mouse.move` ~1s, `human_click` ~13s. O remédio está em
+    `launch_kwargs` (`--disable-gpu-vsync`, `--disable-frame-rate-limit`).
     """
     if sys.platform != "win32":
         return 0

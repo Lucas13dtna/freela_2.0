@@ -121,6 +121,25 @@ class ScoreConfig:
     #: banda da classe é a informação que importa.
     competition_penalty: float = 0.0
 
+    # ---- Idade ----
+    #: Pontos descontados do total quando a vaga ficou VELHA. Como a
+    #: penalidade de concorrência, sai do total e atravessa a banda.
+    #:
+    #: Existe porque o frescor não distingue o velho do muito velho: com meia-
+    #: vida de 6h ele já está em ~0 com dois dias, e uma vaga de 3 dias empata
+    #: com uma de 30. Dentro da banda isso não mudava nada — um explicativo de
+    #: SaaS de um mês seguia no topo, embora quase certamente já tenha fechado.
+    #: Pedido do Lucas em 02/10/2026, olhando a lista do Contra: 78 de 146
+    #: vagas tinham mais de 14 dias.
+    #:
+    #: Linear: nada até `age_grace_days`, a penalidade cheia a partir de
+    #: `age_full_days`. ZERO por padrão — a Workana e a Upwork listam por
+    #: recência e quase não mostram vaga velha; o Contra recebe um valor de
+    #: verdade por `platform_settings`.
+    age_penalty: float = 0.0
+    age_grace_days: float = 3.0
+    age_full_days: float = 21.0
+
     # ---- Orçamento ----
     #: O projeto rende, na prática, um pouco mais que METADE do piso anunciado.
     #: O teto da faixa é inflado e é ignorado.
@@ -260,6 +279,19 @@ def score_client(inp: ScoreInput, cfg: ScoreConfig) -> tuple[float, dict[str, An
     return sum(componentes) / len(componentes), detalhes
 
 
+def age_penalty(
+    inp: ScoreInput, cfg: ScoreConfig, now: datetime | None = None
+) -> tuple[float, float | None]:
+    """(pontos a descontar, dias desde a publicação). Sem data, não pune."""
+    if cfg.age_penalty <= 0 or inp.posted_at is None:
+        return 0.0, None
+    now = now or datetime.now()
+    dias = max(0.0, (now - inp.posted_at).total_seconds() / 86400.0)
+    janela = max(cfg.age_full_days - cfg.age_grace_days, 0.001)
+    fracao = min(1.0, max(0.0, (dias - cfg.age_grace_days) / janela))
+    return cfg.age_penalty * fracao, dias
+
+
 def classify(inp: ScoreInput, cfg: ScoreConfig) -> WorkClass:
     """A classe deste lead. Mesma chamada que o pricing usa — uma verdade só."""
     return classify_work(
@@ -314,6 +346,11 @@ def score_lead(
     penalidade = cfg.competition_penalty * (1.0 - f_con)
     total -= penalidade
 
+    # A penalidade por IDADE, também depois da banda — ver
+    # `ScoreConfig.age_penalty`.
+    penalidade_idade, dias = age_penalty(inp, cfg, now)
+    total -= penalidade_idade
+
     breakdown = {
         "total": round(total, 1),
         "classe": {
@@ -331,7 +368,15 @@ def score_lead(
         },
         # Os quatro modificadores. `fracao` é 0–1; `peso` é o quanto ela conta
         # na posição dentro da banda. Nenhum deles pode tirar o lead da banda.
-        "frescor": {"fracao": round(f_fre, 3), "peso": w.freshness, **d_fr},
+        "frescor": {
+            "fracao": round(f_fre, 3),
+            "peso": w.freshness,
+            # Explicitado pelo mesmo motivo da penalidade de concorrência: uma
+            # queda de 40 pontos sem origem no breakdown seria score mágico.
+            "penalidade_idade": round(penalidade_idade, 1),
+            **({"dias_desde_publicacao": round(dias, 1)} if dias is not None else {}),
+            **d_fr,
+        },
         "concorrencia": {
             "fracao": round(f_con, 3),
             "peso": w.competition,
@@ -351,6 +396,7 @@ def score_lead(
 __all__ = [
     "Audience",
     "ModifierWeights",
+    "age_penalty",
     "ScoreConfig",
     "ScoreInput",
     "ServiceTier",

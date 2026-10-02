@@ -134,7 +134,8 @@ class _Item extends ConsumerWidget {
   /// novo (24/09/2026) e conferir é o jeito de validar os seletores ao vivo
   /// sem mandar nada.
   bool get _temConferencia =>
-      item.leadUrl.contains('upwork.com') || item.leadUrl.contains('contra.com');
+      item.leadUrl.contains('upwork.com') ||
+      item.leadUrl.contains('contra.com');
 
   /// Reabre o MESMO diálogo de enfileirar, já preenchido.
   ///
@@ -261,22 +262,29 @@ class _Item extends ConsumerWidget {
                   color: cor,
                 ),
               ),
-              const SizedBox(width: 12),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: AppColors.success.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: Text(
-                  formatMoney(item.bidAmount, item.currency),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.success,
+              // Sem valor (as candidaturas do Contra): sem selo. "US$ 0" diria
+              // que você se ofereceu de graça.
+              if (item.bidAmount > 0) ...[
+                const SizedBox(width: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.success.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    formatMoney(item.bidAmount, item.currency),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.success,
+                    ),
                   ),
                 ),
-              ),
+              ],
               const SizedBox(width: 10),
               Text(
                 'score ${item.scoreAtSend}',

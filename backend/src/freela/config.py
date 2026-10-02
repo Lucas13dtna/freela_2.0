@@ -181,6 +181,12 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "deixando claro que sou um freelancer de ticket médio/alto que entrega "
         "vídeos que geram resultados reais e mensuráveis."
     ),
+    #: Tamanho MÁXIMO da proposta redigida pela IA, em caracteres (0 = sem
+    #: limite). Um número, e não uma frase nas orientações: escrito no meio do
+    #: texto livre, "no máximo 700 caracteres" era ignorado (medido em
+    #: 02/10/2026: propostas de 750 a 1.150). Vai como a ÚLTIMA instrução do
+    #: prompt, e o diálogo conta os caracteres contra ele.
+    "ai_draft_max_chars": 700,
     #: O IDIOMA da proposta, por plataforma. Governa três coisas de uma vez: qual
     #: template é escolhido, em que língua sai a frase de `%service`, e a
     #: instrução de idioma que vai no prompt da IA.
@@ -499,6 +505,12 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "pessoal:empresa": [0, 18],
         "pessoal:indefinido": [0, 18],
         "pessoal:pessoa": [0, 18],
+        # Não é trabalho de vídeo (logo, site, UI, copy). Só existe nas
+        # plataformas com o portão de vídeo ligado (`PLATFORMS_REQUIRE_VIDEO`):
+        # o Contra lista de tudo, e isso vai para o FIM, abaixo até da edição.
+        "nao_video:empresa": [0, 8],
+        "nao_video:indefinido": [0, 8],
+        "nao_video:pessoa": [0, 8],
     },
     # ------------------------------------------------------------------
     # Peso RELATIVO dos modificadores, dentro da banda.
@@ -547,6 +559,8 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "edicao": 400.0,
         "pessoal": 400.0,
         "indefinido": 600.0,
+        # Só no Contra, onde a candidatura nem leva valor.
+        "nao_video": 600.0,
     },
     #: Usado quando o tier não tem valor configurado.
     "bid_default_amount": 600.0,
@@ -572,6 +586,13 @@ DEFAULT_SETTINGS: dict[str, object] = {
     #: `platform_settings`. É o único fator que atravessa a banda da classe —
     #: ver `ScoreConfig.competition_penalty`.
     "score_competition_penalty": 0.0,
+    #: Pontos descontados do total quando a vaga envelhece: nada até
+    #: `score_age_grace_days`, cheio a partir de `score_age_full_days`, linear
+    #: entre os dois. ZERO no global; o Contra, que mostra vagas de semanas,
+    #: recebe um valor por `platform_settings` — ver `ScoreConfig.age_penalty`.
+    "score_age_penalty": 0.0,
+    "score_age_grace_days": 3.0,
+    "score_age_full_days": 21.0,
     # ------------------------------------------------------------------
     # Ajustes que valem DIFERENTE por plataforma: {"upwork": {"chave": v}}.
     #
@@ -782,6 +803,36 @@ UPWORK_TEMPLATE_EN = (
 #: Plataformas cuja candidatura não leva valor. A IA não fala de preço nelas.
 PLATFORMS_WITHOUT_BID_AMOUNT: frozenset[str] = frozenset({"contra"})
 
+#: Plataformas cujas vagas PRECISAM provar que são de vídeo antes de entrar no
+#: ranking por tipo.
+#:
+#: A Workana e a Upwork chegam já filtradas por categoria/busca de vídeo, e o
+#: léxico de tipos foi escrito sob essa premissa: lá "saas" e "b2b" significam
+#: "vídeo para uma SaaS". O Contra lista de TUDO — logo, site, UI, copy —, e a
+#: mesma premissa punha "Brand Identity Designer for SaaS" a 74 e um redator
+#: de artigo B2B a 93, acima de qualquer editor de vídeo (medido nas 147 vagas
+#: reais em 01/10/2026). Ordem pedida pelo Lucas: explicativo animado de
+#: produto, depois vídeo em geral, e o que não é vídeo por último.
+PLATFORMS_REQUIRE_VIDEO: frozenset[str] = frozenset({"contra"})
+
+#: Termos que provam vídeo no TÍTULO. Sem `editor`/`edit` soltos: "Content
+#: Editor" é texto. A edição de vídeo entra pelo papel ou por "video editor".
+VIDEO_TITLE_TERMS: tuple[str, ...] = (
+    "video", "videos", "vídeo", "vídeos", "video editor", "video editing",
+    "animation", "animated", "animator", "animação", "animado", "animada",
+    "motion", "explainer", "explicativo", "reel", "reels", "tiktok", "youtube",
+    "videographer", "after effects", "premiere", "ugc", "short-form",
+    "short form", "film", "trailer", "sizzle", "lottie",
+)
+
+#: O PAPEL PRINCIPAL da vaga (o primeiro que o Contra lista) que prova vídeo.
+#: Só o primeiro: o Contra enche a lista de papéis acessórios, e um "Brand
+#: Designer" com "Motion Designer" em segundo lugar é trabalho de marca.
+VIDEO_ROLE_TERMS: tuple[str, ...] = (
+    "video editor", "video producer", "videographer", "motion designer",
+    "motion graphics", "animator", "video", "explainer",
+)
+
 #: Limite do editor de mensagem, por plataforma. O Contra corta no limite, e
 #: uma candidatura truncada no meio de uma frase é pior que uma curta.
 PROPOSAL_MAX_CHARS: dict[str, int] = {"contra": 1500}
@@ -844,12 +895,16 @@ PLATFORM_OVERRIDABLE: frozenset[str] = frozenset(
         # textos diferentes, não traduções um do outro.
         "ai_profile",
         "ai_draft_guidance",
+        "ai_draft_max_chars",
         "proposal_language",
         # Concorrência: onde a proposta CUSTA, o número de candidatos pesa
         # muito mais. Na Workana a conexão é barata; na Upwork são 9 connects.
         "score_modifier_weights",
         "score_competition_saturation",
         "score_competition_penalty",
+        "score_age_penalty",
+        "score_age_grace_days",
+        "score_age_full_days",
     }
 )
 

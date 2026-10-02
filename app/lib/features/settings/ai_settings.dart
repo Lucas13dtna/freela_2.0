@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../leads/platform_tabs.dart';
 import 'settings_screen.dart';
 
 /// IA (Claude API) — opcional. Liga/desliga, chave, modelo, teto de gasto e o
@@ -23,7 +24,15 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
   late final TextEditingController _key;
   late final TextEditingController _model;
   late final TextEditingController _budget;
-  late final TextEditingController _guidance;
+  final _guidance = TextEditingController();
+  final _maxChars = TextEditingController();
+
+  /// As orientações e o tamanho são POR PLATAFORMA. Até 02/10/2026 este card
+  /// editava só o global, enquanto a Upwork e o Contra tinham o próprio texto
+  /// (semeado pelas migrações) e era ESSE que chegava à IA: o que se salvava
+  /// aqui não valia para elas, e nada na tela dizia isso.
+  String _plataforma = 'workana';
+  String? _carregadaPara;
   late bool _enabled;
   late bool _hadKey; // já existe uma chave salva no backend?
   bool _obscure = true;
@@ -42,9 +51,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
     _budget = TextEditingController(
       text: (v['ai_monthly_budget_usd'] as num?)?.toStringAsFixed(0) ?? '10',
     );
-    _guidance = TextEditingController(
-      text: (v['ai_draft_guidance'] as String?) ?? '',
-    );
     _enabled = (v['ai_enabled'] as bool?) ?? false;
   }
 
@@ -54,11 +60,45 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
     _model.dispose();
     _budget.dispose();
     _guidance.dispose();
+    _maxChars.dispose();
     super.dispose();
+  }
+
+  /// Espelha `get_platform_setting`: override se houver, global se não.
+  Map<String, dynamic> _vigentes(Map<String, dynamic> s) {
+    final over =
+        (s['platform_settings'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final dela = (over[_plataforma] as Map?)?.cast<String, dynamic>() ?? const {};
+    return {...s, ...dela};
+  }
+
+  /// Mescla no dicionário INTEIRO: o backend grava `platform_settings` como um
+  /// valor só, e mandar só esta aba apagaria os ajustes das outras.
+  Map<String, dynamic> _overridesComEstaAba() {
+    final over = <String, dynamic>{
+      ...((widget.values['platform_settings'] as Map?)
+              ?.cast<String, dynamic>() ??
+          const {}),
+    };
+    over[_plataforma] = {
+      ...((over[_plataforma] as Map?)?.cast<String, dynamic>() ?? const {}),
+      'ai_draft_guidance': _guidance.text,
+      'ai_draft_max_chars': int.tryParse(_maxChars.text.trim()) ?? 0,
+    };
+    return over;
+  }
+
+  void _loadPlataforma() {
+    if (_carregadaPara == _plataforma) return;
+    _carregadaPara = _plataforma;
+    final v = _vigentes(widget.values);
+    _guidance.text = (v['ai_draft_guidance'] as String?) ?? '';
+    _maxChars.text = '${(v['ai_draft_max_chars'] as num?)?.toInt() ?? 0}';
   }
 
   @override
   Widget build(BuildContext context) {
+    _loadPlataforma();
     return SettingsCard(
       title: 'Inteligência artificial',
       subtitle:
@@ -133,7 +173,8 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
         const SizedBox(height: 4),
         const Text(
           'Instruções em texto que a IA segue ao escrever a proposta (tom, '
-          'foco, o que mencionar). Separado do perfil — aqui é COMO escrever.',
+          'foco, o que mencionar). Separado do perfil — aqui é COMO escrever. '
+          'Cada plataforma tem as suas: a Upwork e o Contra escrevem em inglês.',
           style: TextStyle(
             fontSize: 12,
             color: AppColors.textMuted,
@@ -141,13 +182,38 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           ),
         ),
         const SizedBox(height: 8),
+        SettingsPlatformTabs(
+          atual: _plataforma,
+          onChanged: (p) => setState(() {
+            _plataforma = p;
+            _carregadaPara = null;
+          }),
+        ),
+        const SizedBox(height: 10),
         TextField(
           controller: _guidance,
-          maxLines: 6,
+          maxLines: 8,
           minLines: 4,
           style: const TextStyle(fontSize: 13, height: 1.4),
           decoration: const InputDecoration(
             hintText: '- O texto deve ser curto e orientado a resultados...',
+          ),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          width: 260,
+          child: TextField(
+            controller: _maxChars,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: InputDecoration(
+              labelText: 'Tamanho máximo da proposta',
+              suffixText: 'caracteres',
+              helperText: _plataforma == 'contra'
+                  ? '0 = sem limite. O Contra corta em 1500; a IA mira até 1300.'
+                  : '0 = sem limite. É a última ordem que a IA recebe.',
+              helperMaxLines: 2,
+            ),
           ),
         ),
         const SizedBox(height: 12),
@@ -171,7 +237,7 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
                     : _model.text.trim(),
                 'ai_monthly_budget_usd':
                     double.tryParse(_budget.text.replaceAll(',', '.')) ?? 10,
-                'ai_draft_guidance': _guidance.text,
+                'platform_settings': _overridesComEstaAba(),
               });
               if (mounted) {
                 setState(() {

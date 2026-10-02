@@ -320,6 +320,8 @@ const _kTiers = <String, String>{
   'edicao': 'Edição',
   'indefinido': 'Indefinido',
   'pessoal': 'Pessoal',
+  // Só no Contra, que lista logo, site e UI junto com vídeo. Fim do ranking.
+  'nao_video': 'Não é vídeo',
 };
 
 class _FiltroDeClasse extends ConsumerWidget {

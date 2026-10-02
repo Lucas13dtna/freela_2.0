@@ -61,6 +61,10 @@ ESPERA_FEED_MS = 30_000
 ESPERA_SESSAO_MS = 20_000
 ESPERA_DIALOGO_MS = 15_000
 ESPERA_PROJETOS_MS = 10_000
+#: O editor da mensagem, DEPOIS de o diálogo aparecer. Generoso: na primeira
+#: candidatura da sessão o BlockNote ainda está sendo baixado (ver
+#: `_esperar_editor`), e esperar custa segundos; falhar custa a proposta.
+ESPERA_EDITOR_MS = 20_000
 #: O envio: da resposta da mutação, não da tela.
 ESPERA_ENVIO_MS = 30_000
 
@@ -603,9 +607,12 @@ class ContraAdapter(BrowserPlatform):
 
     async def _preencher_campos(self, page: Page, draft: ProposalDraft) -> None:
         """Só o preenchimento, sem navegar e sem enviar — testável na fixture."""
-        editor = await first_match(page, self.sel.chain("proposal", "message"))
+        editor = await self._esperar_editor(page)
         if editor is None:
-            raise RuntimeError("não achei o editor da mensagem no formulário do Contra")
+            raise RuntimeError(
+                "o editor da mensagem não apareceu no formulário do Contra em "
+                f"{ESPERA_EDITOR_MS // 1000}s"
+            )
         await self._escrever_mensagem(editor, draft.message)
 
         # O link de calendário vem preenchido do seu perfil: não se mexe.
@@ -613,6 +620,26 @@ class ContraAdapter(BrowserPlatform):
         # Projetos por ÚLTIMO: a seleção abre por cima do formulário.
         if draft.portfolio_refs:
             await self._selecionar_projetos(page, draft.portfolio_refs)
+
+    async def _esperar_editor(self, page: Page) -> Locator | None:
+        """Espera o editor da mensagem ficar VISÍVEL, e não só o diálogo.
+
+        O diálogo "Apply to project" aparece antes do editor: o BlockNote é
+        carregado sob demanda, e na PRIMEIRA candidatura da sessão o código
+        dele ainda está chegando quando o diálogo já está na tela. Procurar o
+        editor uma vez só, sem esperar, falhava quase sempre na primeira
+        proposta e nunca na segunda (com o código já em cache) — relatado pelo
+        Lucas em 01/10/2026.
+        """
+        cadeia = self.sel.chain("proposal", "message")
+        try:
+            await page.locator(", ".join(cadeia)).first.wait_for(
+                state="visible", timeout=ESPERA_EDITOR_MS
+            )
+        except Exception:
+            await self._check_challenge(page)
+            return None
+        return await first_match(page, cadeia)
 
     async def _escrever_mensagem(self, editor: Locator, mensagem: str) -> None:
         """Escreve no BlockNote parágrafo por parágrafo, e CONFERE.

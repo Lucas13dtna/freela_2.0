@@ -162,6 +162,8 @@ SERVICE_PHRASES: dict[ServiceTier, str] = {
     ServiceTier.EDITING: "edição de vídeos",
     ServiceTier.PERSONAL: "produções audiovisuais",
     ServiceTier.UNKNOWN: "vídeos animados e explicativos",
+    # Vaga que não é de vídeo (só no Contra): o que o Lucas oferece ali.
+    ServiceTier.NON_VIDEO: "motion design e vídeo",
 }
 
 #: As mesmas frases em inglês, para as plataformas com `proposal_language="en"`.
@@ -176,4 +178,5 @@ SERVICE_PHRASES_EN: dict[ServiceTier, str] = {
     ServiceTier.EDITING: "video editing",
     ServiceTier.PERSONAL: "video production",
     ServiceTier.UNKNOWN: "animated explainer videos",
+    ServiceTier.NON_VIDEO: "motion design and video",
 }

@@ -21,16 +21,24 @@ from __future__ import annotations
 
 from sqlmodel import Session
 
+from freela import config
 from freela.db.session import get_platform_setting, get_setting
 from freela.services.pricing import BidDecision, price_for_class
 from freela.services.scoring import ModifierWeights, ScoreConfig
 from freela.services.taxonomy import TaxonomyConfig, WorkClass, classify_work
 
 
-def build_taxonomy(session: Session) -> TaxonomyConfig:
-    """Os léxicos de classificação. Uma verdade só, para score e preço."""
+def build_taxonomy(session: Session, platform: str | None = None) -> TaxonomyConfig:
+    """Os léxicos de classificação. Uma verdade só, para score e preço.
+
+    Com `platform`, liga o portão de vídeo onde ele vale
+    (`config.PLATFORMS_REQUIRE_VIDEO`).
+    """
     termos = get_setting(session, "taxonomy_terms") or {}
     return TaxonomyConfig(
+        require_video=platform in config.PLATFORMS_REQUIRE_VIDEO,
+        video_title_terms=list(config.VIDEO_TITLE_TERMS),
+        video_role_terms=list(config.VIDEO_ROLE_TERMS),
         tier_terms={str(k): [str(t) for t in (v or [])] for k, v in termos.items()},
         business_terms=list(get_setting(session, "taxonomy_business_terms") or []),
         person_terms=list(get_setting(session, "taxonomy_person_terms") or []),
@@ -44,7 +52,7 @@ def classify_lead(session: Session, lead) -> WorkClass:
         title=lead.title,
         description=lead.description,
         skills=getattr(lead, "skills", None),
-        cfg=build_taxonomy(session),
+        cfg=build_taxonomy(session, platform_of(session, lead)),
         client_projects_posted=getattr(lead, "client_projects_posted", None),
     )
 
@@ -123,11 +131,14 @@ def build_score_config(session: Session, platform: str | None = None) -> ScoreCo
             client=int(pesos.get("cliente", 20)),
             budget=int(pesos.get("orcamento", 15)),
         ),
-        taxonomy=build_taxonomy(session),
+        taxonomy=build_taxonomy(session, platform),
         bands={str(k): [float(v[0]), float(v[1])] for k, v in bandas.items() if len(v) == 2},
         freshness_halflife_hours=float(get_setting(session, "score_freshness_halflife_hours")),
         competition_saturation=int(ajuste("score_competition_saturation")),
         competition_penalty=float(ajuste("score_competition_penalty") or 0.0),
+        age_penalty=float(ajuste("score_age_penalty") or 0.0),
+        age_grace_days=float(ajuste("score_age_grace_days") or 0.0),
+        age_full_days=float(ajuste("score_age_full_days") or 0.0),
         budget_floor_ratio=float(get_setting(session, "budget_floor_ratio")),
         min_acceptable_price=float(get_setting(session, "min_acceptable_price")),
     )

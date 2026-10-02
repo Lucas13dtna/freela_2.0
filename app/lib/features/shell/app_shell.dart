@@ -6,6 +6,7 @@ import '../../core/theme.dart';
 import '../leads/leads_screen.dart';
 import '../queue/queue_screen.dart';
 import '../settings/settings_screen.dart';
+import 'activity_panel.dart';
 import 'status_bar.dart';
 
 /// A casca do app.
@@ -48,6 +49,20 @@ class AppShell extends ConsumerWidget {
                   leading: const Padding(
                     padding: EdgeInsets.only(top: 4, bottom: 18),
                     child: AppLogo(size: 30),
+                  ),
+                  // O que sobrou da barra superior: as enviadas de hoje e o
+                  // registro de atividade, no rodapé.
+                  trailingAtBottom: true,
+                  trailing: const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SentTodayCounter(),
+                        SizedBox(height: 6),
+                        ActivityButton(),
+                      ],
+                    ),
                   ),
                   destinations: [
                     const NavigationRailDestination(

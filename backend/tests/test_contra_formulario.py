@@ -61,6 +61,7 @@ def _paciencia_curta(monkeypatch):
         ("ESPERA_SESSAO_MS", 800),
         ("ESPERA_DIALOGO_MS", 800),
         ("ESPERA_PROJETOS_MS", 800),
+        ("ESPERA_EDITOR_MS", 4_000),
     ):
         monkeypatch.setattr(contra_mod, nome, curto)
 
@@ -156,6 +157,36 @@ class TestFormulario:
         # Os parágrafos viram LINHAS, não um bloco corrido.
         assert texto.index("Hi there,") < texto.index("I can help") < texto.index("Best")
         assert "\n" in texto
+
+    async def _editor_atrasado(self, pagina, atraso_ms: int | None) -> None:
+        """Tira o editor da página e o devolve depois de `atraso_ms` — ou
+        nunca, com `None`. É a primeira candidatura da sessão: o diálogo já
+        está na tela e o BlockNote ainda está sendo baixado."""
+        await pagina.evaluate(
+            """(atraso) => {
+                const raiz = document.querySelector("[aria-label='Application message']");
+                const pai = raiz.parentElement;
+                raiz.remove();
+                if (atraso !== null) setTimeout(() => pai.appendChild(raiz), atraso);
+            }""",
+            atraso_ms,
+        )
+
+    async def test_espera_o_editor_que_chega_depois_do_dialogo(self, abrir, adapter):
+        """O erro relatado em 01/10/2026: "não achei o editor" na primeira
+        proposta, e sucesso ao retentar. A busca era instantânea, sem espera."""
+        pagina = await abrir("contra_apply.html")
+        await self._editor_atrasado(pagina, 1500)
+        await adapter._preencher_campos(pagina, draft())
+        editor = await first_match(pagina, adapter.sel.chain("proposal", "message"))
+        assert "Best, Lucas" in await editor.inner_text()
+
+    async def test_editor_que_nunca_chega_e_erro_explicado(self, abrir, adapter, monkeypatch):
+        monkeypatch.setattr(contra_mod, "ESPERA_EDITOR_MS", 500)
+        pagina = await abrir("contra_apply.html")
+        await self._editor_atrasado(pagina, None)
+        with pytest.raises(RuntimeError, match="não apareceu"):
+            await adapter._preencher_campos(pagina, draft())
 
     async def test_mensagem_acima_do_limite_e_recusada_antes_de_navegar(self, adapter):
         """1500 é o limite do editor. Acima disso o Contra corta, e a
