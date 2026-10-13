@@ -151,7 +151,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # IA (opcional — sem chave, o app cai no template estático)
     "ai_enabled": False,
     "ai_model": "claude-opus-4-8",
-    "ai_monthly_budget_usd": 10.0,
     #: Chave da API da Anthropic. Também pode vir de ANTHROPIC_API_KEY no
     #: ambiente; a variável de ambiente tem prioridade. É um app local de um
     #: usuário só, então a chave vive no banco local — nunca sai da máquina.

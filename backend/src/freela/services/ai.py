@@ -17,7 +17,10 @@ estático e nenhuma tela quebra:
 vai no `system` com `cache_control`. O briefing volátil vai na mensagem do
 usuário — assim o prefixo é reaproveitado entre chamadas e o custo despenca.
 
-Cada chamada grava `AiUsage` (tokens + custo estimado) para o medidor na UI.
+**Sem teto nem medidor de gasto.** Existiu um (custo ESTIMADO por chamada,
+somado no mês), e bloqueou a IA em 10/2026 com créditos sobrando: a estimativa
+não enxerga recargas nem o saldo real. Quem sabe se há crédito é a API — quando
+falta, a chamada falha e `_erro_da_api` traduz o motivo para a tela.
 """
 
 from __future__ import annotations
@@ -26,14 +29,12 @@ import json
 import logging
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
-from datetime import datetime
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlmodel import Session, select
 
 from freela import config
-from freela.db.models import AiUsage, Lead, Platform, PortfolioItem, Proposal
+from freela.db.models import Lead, Platform, PortfolioItem, Proposal
 from freela.db.session import get_engine, get_platform_setting, get_setting
 from freela.services import estilo, templates
 from freela.services.anexos import group_by_suffix
@@ -43,39 +44,9 @@ from freela.services.strategy import platform_of
 
 log = logging.getLogger("freela.ai")
 
-# --------------------------------------------------------------------------
-# Preços (USD por milhão de tokens). São ESTIMATIVAS para o medidor de custo —
-# a fatura real vem do Console da Anthropic. Ordem de grandeza do Opus.
-# --------------------------------------------------------------------------
-#: Regra dos preços de cache (vale para todos): leitura = 0,1× a entrada;
-#: escrita = 1,25× a entrada (TTL de 5 min). Sonnet 5 está com preço
-#: promocional (US$ 2/10) até 31/08/2026 — mantemos o cheio (US$ 3/15) de
-#: propósito: é melhor o medidor superestimar do que te surpreender na fatura.
-_PRICING: dict[str, dict[str, float]] = {
-    "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
-    "claude-opus-4-8": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
-    "claude-opus-4-7": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
-    "claude-sonnet-5": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
-    "claude-haiku-4-5-20251001": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
-    "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
-}
-#: Preço desconhecido → assume Fable 5 (o mais caro), para o medidor nunca
-#: SUBestimar o gasto. Prefixo do modelo casa variantes datadas.
-_DEFAULT_PRICING = {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5}
-
-
-def _pricing_for(model: str) -> dict[str, float]:
-    if model in _PRICING:
-        return _PRICING[model]
-    # Casa por prefixo: "claude-haiku-4-5-20251001" → "claude-haiku-4-5".
-    for nome, precos in _PRICING.items():
-        if model.startswith(nome):
-            return precos
-    return _DEFAULT_PRICING
-
 
 class AiUnavailable(Exception):
-    """A IA não pode rodar: sem chave, desligada, ou estourou o teto de gasto."""
+    """A IA não pode rodar: sem chave, desligada, ou a API recusou a chamada."""
 
 
 # --------------------------------------------------------------------------
@@ -91,9 +62,7 @@ def api_key(session: Session) -> str:
 def is_available(session: Session) -> bool:
     if not bool(get_setting(session, "ai_enabled")):
         return False
-    if not api_key(session):
-        return False
-    return not over_budget(session)
+    return bool(api_key(session))
 
 
 def unavailable_reason(session: Session) -> str | None:
@@ -102,9 +71,6 @@ def unavailable_reason(session: Session) -> str | None:
         return "A IA está desligada nos Ajustes."
     if not api_key(session):
         return "Sem chave da API. Adicione-a nos Ajustes."
-    if over_budget(session):
-        teto = float(get_setting(session, "ai_monthly_budget_usd") or 0)
-        return f"Teto de gasto do mês (US$ {teto:.0f}) atingido."
     return None
 
 
@@ -121,83 +87,28 @@ def _client(session: Session):
     return anthropic.Anthropic(api_key=key)
 
 
-# --------------------------------------------------------------------------
-# Custo e medidor
-# --------------------------------------------------------------------------
+def _erro_da_api(exc: Exception) -> AiUnavailable:
+    """Traduz a falha da Claude API num motivo legível para a tela.
 
+    Sem crédito, a API responde 400 com "Your credit balance is too low..." —
+    é o caso que importa aqui, já que não há mais teto local adivinhando.
+    """
+    import anthropic
 
-def _cost(model: str, usage) -> float:
-    p = _pricing_for(model)
-    read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    write = getattr(usage, "cache_creation_input_tokens", 0) or 0
-    inp = (usage.input_tokens or 0)
-    out = (usage.output_tokens or 0)
-    return (
-        inp * p["input"]
-        + out * p["output"]
-        + read * p["cache_read"]
-        + write * p["cache_write"]
-    ) / 1_000_000.0
-
-
-def _record(session: Session, purpose: str, model: str, usage, lead_id: int | None) -> float:
-    custo = _cost(model, usage)
-    row = AiUsage(
-        purpose=purpose,
-        model=model,
-        input_tokens=usage.input_tokens or 0,
-        output_tokens=usage.output_tokens or 0,
-        cache_read_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
-        cache_write_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
-        cost_usd=custo,
-        lead_id=lead_id,
-    )
-    session.add(row)
-    session.commit()
-    return custo
-
-
-def _month_start() -> datetime:
-    hoje = datetime.now()
-    return hoje.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-
-def month_cost(session: Session) -> float:
-    rows = session.exec(select(AiUsage).where(AiUsage.created_at >= _month_start())).all()
-    return sum(r.cost_usd for r in rows)
-
-
-def over_budget(session: Session) -> bool:
-    teto = float(get_setting(session, "ai_monthly_budget_usd") or 0)
-    if teto <= 0:
-        return False
-    return month_cost(session) >= teto
-
-
-@dataclass(slots=True)
-class UsageSummary:
-    month_cost_usd: float
-    month_budget_usd: float
-    calls: int
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
-    enabled: bool
-    has_key: bool
-
-
-def usage_summary(session: Session) -> UsageSummary:
-    rows = session.exec(select(AiUsage).where(AiUsage.created_at >= _month_start())).all()
-    return UsageSummary(
-        month_cost_usd=round(sum(r.cost_usd for r in rows), 4),
-        month_budget_usd=float(get_setting(session, "ai_monthly_budget_usd") or 0),
-        calls=len(rows),
-        input_tokens=sum(r.input_tokens for r in rows),
-        output_tokens=sum(r.output_tokens for r in rows),
-        cache_read_tokens=sum(r.cache_read_tokens for r in rows),
-        enabled=bool(get_setting(session, "ai_enabled")),
-        has_key=bool(api_key(session)),
-    )
+    msg = getattr(exc, "message", None) or str(exc)
+    log.warning("falha na Claude API: %s", msg)
+    if "credit balance" in msg.lower():
+        return AiUnavailable(
+            "Sem crédito na conta da Anthropic. Adicione créditos no Console "
+            "(Plans & Billing) e tente de novo."
+        )
+    if isinstance(exc, anthropic.AuthenticationError):
+        return AiUnavailable("A chave da API foi recusada. Confira-a nos Ajustes.")
+    if isinstance(exc, anthropic.RateLimitError):
+        return AiUnavailable("Limite de requisições da API atingido. Espere um pouco e tente de novo.")
+    if isinstance(exc, anthropic.APIConnectionError):
+        return AiUnavailable("Sem conexão com a API da Anthropic. Tente de novo.")
+    return AiUnavailable(f"A API da Anthropic recusou a chamada: {msg}")
 
 
 # --------------------------------------------------------------------------
@@ -500,42 +411,46 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
     if not is_available(session):
         raise AiUnavailable(unavailable_reason(session) or "IA indisponível.")
 
+    import anthropic
+
     client = _client(session)
     model = _model(session)
     plataforma = platform_of(session, lead)
     teto = PORTFOLIO_MAX_SUGERIDOS.get(plataforma or "", PORTFOLIO_MAX_SUGERIDOS_PADRAO)
-    resp = client.messages.create(
-        model=model,
-        # Folgado de propósito: nos modelos atuais o raciocínio é sempre
-        # ligado e gasta deste mesmo teto. Com 1024, uma análise que pensasse
-        # um pouco mais seria cortada antes de fechar o JSON.
-        max_tokens=8000,
-        system=_system_blocks(session, plataforma),
-        output_config={"format": {"type": "json_schema", "schema": _ANALYSIS_SCHEMA}},
-        messages=[
-            {
-                "role": "user",
-                "content": (
-                    "Leia este briefing e registre a análise.\n"
-                    "1. PRINCIPAL — portfólios: escolha pelo ref do catálogo os "
-                    f"que mais provam experiência no que a vaga pede, no máximo "
-                    f"{teto}, do mais aderente para o menos. Prefira o mesmo "
-                    "formato e nicho a um trabalho só bonito.\n"
-                    "2. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
-                    "EXATAMENTE UM sufixo — o grupo que mais combina com o "
-                    "briefing — e devolva só o sufixo, nunca nomes de arquivo.\n"
-                    "3. Texto curto e objetivo: o resumo diz só a ENTREGA "
-                    "esperada; os pontos de atenção são frases curtas, só os "
-                    "que mudam a decisão de propor ou o preço.\n\n"
-                    + _briefing_text(lead)
-                ),
-            }
-        ],
-    )
-    _record(session, "analysis", model, resp.usage, lead.id)
+    try:
+        resp = client.messages.create(
+            model=model,
+            # Folgado de propósito: nos modelos atuais o raciocínio é sempre
+            # ligado e gasta deste mesmo teto. Com 1024, uma análise que pensasse
+            # um pouco mais seria cortada antes de fechar o JSON.
+            max_tokens=8000,
+            system=_system_blocks(session, plataforma),
+            output_config={"format": {"type": "json_schema", "schema": _ANALYSIS_SCHEMA}},
+            messages=[
+                {
+                    "role": "user",
+                    "content": (
+                        "Leia este briefing e registre a análise.\n"
+                        "1. PRINCIPAL — portfólios: escolha pelo ref do catálogo os "
+                        f"que mais provam experiência no que a vaga pede, no máximo "
+                        f"{teto}, do mais aderente para o menos. Prefira o mesmo "
+                        "formato e nicho a um trabalho só bonito.\n"
+                        "2. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
+                        "EXATAMENTE UM sufixo — o grupo que mais combina com o "
+                        "briefing — e devolva só o sufixo, nunca nomes de arquivo.\n"
+                        "3. Texto curto e objetivo: o resumo diz só a ENTREGA "
+                        "esperada; os pontos de atenção são frases curtas, só os "
+                        "que mudam a decisão de propor ou o preço.\n\n"
+                        + _briefing_text(lead)
+                    ),
+                }
+            ],
+        )
+    except anthropic.APIError as e:
+        raise _erro_da_api(e) from e
 
-    # A chamada já foi PAGA neste ponto (o usage está gravado). Se a resposta
-    # vier fora do formato, devolve um erro explicado — não um 500 opaco.
+    # A chamada já foi PAGA neste ponto. Se a resposta vier fora do formato,
+    # devolve um erro explicado — não um 500 opaco.
     if resp.stop_reason == "refusal":
         raise AiUnavailable("A IA recusou analisar este briefing.")
     if resp.stop_reason == "max_tokens":
@@ -800,24 +715,27 @@ def draft_proposal_stream(lead_id: int, amount: float, extra: str | None = None)
         if lead is None:
             raise AiUnavailable("Lead não encontrado.")
 
+        import anthropic
+
         client = _client(session)
         model = _model(session)
-        with client.messages.stream(
-            model=model,
-            # Folgado: o raciocínio dos modelos atuais é sempre ligado e gasta
-            # deste teto. O TAMANHO da proposta é controlado no prompt
-            # (`draft_max_chars`), não aqui — cortar aqui truncaria a frase.
-            max_tokens=8000,
-            system=_system_blocks(session, platform_of(session, lead)),
-            messages=[{"role": "user", "content": _draft_prompt(session, lead, amount, extra)}],
-        ) as stream:
-            # O texto passa pelo filtro de estilo ANTES de chegar à tela.
-            #
-            # Aqui e não na rota: este é o único ponto por onde a redação sai, e
-            # filtrar na saída significa que o que você lê é exatamente o que
-            # será enviado. Filtrar depois, no envio, mostraria na tela um texto
-            # e mandaria outro — a diferença é pequena, e é justamente por isso
-            # que ninguém a notaria.
-            yield from estilo.filtrar_stream(stream.text_stream)
-            final = stream.get_final_message()
-        _record(session, "drafting", model, final.usage, lead_id)
+        try:
+            with client.messages.stream(
+                model=model,
+                # Folgado: o raciocínio dos modelos atuais é sempre ligado e gasta
+                # deste teto. O TAMANHO da proposta é controlado no prompt
+                # (`draft_max_chars`), não aqui — cortar aqui truncaria a frase.
+                max_tokens=8000,
+                system=_system_blocks(session, platform_of(session, lead)),
+                messages=[{"role": "user", "content": _draft_prompt(session, lead, amount, extra)}],
+            ) as stream:
+                # O texto passa pelo filtro de estilo ANTES de chegar à tela.
+                #
+                # Aqui e não na rota: este é o único ponto por onde a redação sai, e
+                # filtrar na saída significa que o que você lê é exatamente o que
+                # será enviado. Filtrar depois, no envio, mostraria na tela um texto
+                # e mandaria outro — a diferença é pequena, e é justamente por isso
+                # que ninguém a notaria.
+                yield from estilo.filtrar_stream(stream.text_stream)
+        except anthropic.APIError as e:
+            raise _erro_da_api(e) from e

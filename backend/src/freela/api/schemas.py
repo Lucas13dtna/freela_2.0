@@ -374,12 +374,8 @@ class AiAnalysisOut(BaseModel):
 
 
 class AiUsageOut(BaseModel):
-    month_cost_usd: float
-    month_budget_usd: float
-    calls: int
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
+    """Se a IA pode ser chamada. Sem custo nem teto: o saldo real só a API sabe."""
+
     enabled: bool
     has_key: bool
     reason: str | None = None
@@ -446,7 +442,6 @@ class StatusOut(BaseModel):
     #: um poller morre ou uma plataforma está bloqueada.
     polling_running: dict[str, bool] = {}
     ai_enabled: bool
-    ai_cost_this_month_usd: float
 
     #: Eventos aguardando entrega na MoveSet Metrics.
     outbox_pending: int

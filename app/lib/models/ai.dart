@@ -38,40 +38,23 @@ class AiAnalysis {
   );
 }
 
-/// Espelha `AiUsageOut` — o medidor de custo do mês.
+/// Espelha `AiUsageOut` — se a IA pode ser chamada. Sem custo nem teto: o
+/// saldo real só a API sabe, e a falha dela chega como erro na tela.
 class AiUsage {
-  final double monthCostUsd;
-  final double monthBudgetUsd;
-  final int calls;
-  final int inputTokens;
-  final int outputTokens;
-  final int cacheReadTokens;
   final bool enabled;
   final bool hasKey;
   final String? reason;
 
   const AiUsage({
-    required this.monthCostUsd,
-    required this.monthBudgetUsd,
-    required this.calls,
-    required this.inputTokens,
-    required this.outputTokens,
-    required this.cacheReadTokens,
     required this.enabled,
     required this.hasKey,
     required this.reason,
   });
 
-  /// A IA está pronta para uso (ligada, com chave, dentro do teto)?
+  /// A IA está pronta para uso (ligada e com chave)?
   bool get available => reason == null;
 
   factory AiUsage.fromJson(Map<String, dynamic> j) => AiUsage(
-    monthCostUsd: (j['month_cost_usd'] as num?)?.toDouble() ?? 0,
-    monthBudgetUsd: (j['month_budget_usd'] as num?)?.toDouble() ?? 0,
-    calls: j['calls'] as int? ?? 0,
-    inputTokens: j['input_tokens'] as int? ?? 0,
-    outputTokens: j['output_tokens'] as int? ?? 0,
-    cacheReadTokens: j['cache_read_tokens'] as int? ?? 0,
     enabled: j['enabled'] as bool? ?? false,
     hasKey: j['has_key'] as bool? ?? false,
     reason: j['reason'] as String?,

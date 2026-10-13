@@ -323,7 +323,7 @@ class Api {
   }
 
   /// Análise estruturada do briefing. Lança [ApiException] se a IA está
-  /// indisponível (sem chave, desligada, teto de gasto) — a mensagem explica.
+  /// indisponível (sem chave, desligada, sem crédito) — a mensagem explica.
   Future<AiAnalysis> analyzeLead(int leadId) async {
     final r = await http
         .post(_u('/leads/$leadId/analyze'))

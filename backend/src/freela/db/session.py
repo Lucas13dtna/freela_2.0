@@ -135,7 +135,22 @@ def init_db() -> None:
         _migrate_contra(session)
         _migrate_banda_nao_video(session)
         _migrate_idade_contra(session)
+        _migrate_sem_teto_de_ia(session)
         session.commit()
+
+
+def _migrate_sem_teto_de_ia(session: Session) -> None:
+    """Apaga o teto mensal de gasto da IA, removido em 13/10/2026.
+
+    O teto comparava um custo ESTIMADO pelo app com um valor fixo e bloqueou a
+    IA com créditos sobrando na conta. Agora quem diz que acabou o crédito é a
+    própria API. A linha sai do banco pelo mesmo motivo de
+    `_migrate_recusar_aumento_programado`: `PATCH /settings` rejeita chave
+    desconhecida. Idempotente sem marcador — apagar o que não existe é no-op.
+    """
+    linha = session.get(Setting, "ai_monthly_budget_usd")
+    if linha is not None:
+        session.delete(linha)
 
 
 def _migrate_idade_contra(session: Session) -> None:

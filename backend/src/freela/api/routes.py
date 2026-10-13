@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 
@@ -45,7 +45,6 @@ from freela.api.schemas import (
 )
 from freela.browser import BrowserBlocked, ManualHold, browser
 from freela.db.models import (
-    AiUsage,
     Lead,
     OutboxEvent,
     Platform,
@@ -362,16 +361,9 @@ async def full_description(lead_id: int, session: Session = Depends(get_session)
 
 @router.get("/ai/usage", response_model=AiUsageOut)
 def ai_usage(session: Session = Depends(get_session)):
-    s = ai.usage_summary(session)
     return AiUsageOut(
-        month_cost_usd=s.month_cost_usd,
-        month_budget_usd=s.month_budget_usd,
-        calls=s.calls,
-        input_tokens=s.input_tokens,
-        output_tokens=s.output_tokens,
-        cache_read_tokens=s.cache_read_tokens,
-        enabled=s.enabled,
-        has_key=s.has_key,
+        enabled=bool(get_setting(session, "ai_enabled")),
+        has_key=bool(ai.api_key(session)),
         reason=ai.unavailable_reason(session),
     )
 
@@ -419,9 +411,19 @@ async def draft_lead(lead_id: int, req: DraftRequest, session: Session = Depends
     # analisado antes). Idempotente: no-op se já foi capturado.
     await leads_service.ensure_full_description(session, lead)
 
+    # Puxa o primeiro pedaço AQUI, antes de abrir o streaming: é nele que a API
+    # recusa (sem crédito, chave inválida). Depois do 200 enviado, o erro só
+    # poderia cortar o texto em silêncio; antes, vira um 400 com o motivo.
+    pedacos = ai.draft_proposal_stream(lead_id, req.amount, req.extra)
+    try:
+        primeiro = await run_in_threadpool(next, pedacos, "")
+    except ai.AiUnavailable as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     def gen():
+        yield primeiro
         try:
-            yield from ai.draft_proposal_stream(lead_id, req.amount, req.extra)
+            yield from pedacos
         except ai.AiUnavailable:
             return
 
@@ -1248,12 +1250,6 @@ async def check_login(platform: str = "workana", session: Session = Depends(get_
 
 @router.get("/status", response_model=StatusOut)
 def read_status(session: Session = Depends(get_session)):
-    inicio_mes = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    custo = sum(
-        u.cost_usd
-        for u in session.exec(select(AiUsage).where(AiUsage.created_at >= inicio_mes)).all()
-    )
-
     fila = queue_service.queued(session)
 
     return StatusOut(
@@ -1271,7 +1267,6 @@ def read_status(session: Session = Depends(get_session)):
         ),
         polling_running=poller.supervisor.running(),
         ai_enabled=bool(get_setting(session, "ai_enabled")),
-        ai_cost_this_month_usd=round(custo, 4),
         outbox_pending=outbox.pending_count(session),
         min_acceptable_price=float(get_setting(session, "min_acceptable_price")),
     )

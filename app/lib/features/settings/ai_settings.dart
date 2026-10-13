@@ -7,8 +7,9 @@ import '../../core/theme.dart';
 import '../leads/platform_tabs.dart';
 import 'settings_screen.dart';
 
-/// IA (Claude API) — opcional. Liga/desliga, chave, modelo, teto de gasto e o
-/// medidor de custo do mês. Sem chave, o app funciona no template estático.
+/// IA (Claude API) — opcional. Liga/desliga, chave e modelo. Sem chave, o app
+/// funciona no template estático. Não há teto nem medidor de gasto: o saldo
+/// real só a API sabe, e quando falta crédito a chamada falha com o motivo.
 class AiSettings extends ConsumerStatefulWidget {
   final Map<String, dynamic> values;
   const AiSettings({super.key, required this.values});
@@ -23,7 +24,6 @@ const _secretKept = '__KEEP__';
 class _AiSettingsState extends ConsumerState<AiSettings> {
   late final TextEditingController _key;
   late final TextEditingController _model;
-  late final TextEditingController _budget;
   final _guidance = TextEditingController();
   final _maxChars = TextEditingController();
 
@@ -48,9 +48,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
     _model = TextEditingController(
       text: (v['ai_model'] as String?) ?? 'claude-opus-4-8',
     );
-    _budget = TextEditingController(
-      text: (v['ai_monthly_budget_usd'] as num?)?.toStringAsFixed(0) ?? '10',
-    );
     _enabled = (v['ai_enabled'] as bool?) ?? false;
   }
 
@@ -58,7 +55,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
   void dispose() {
     _key.dispose();
     _model.dispose();
-    _budget.dispose();
     _guidance.dispose();
     _maxChars.dispose();
     super.dispose();
@@ -139,31 +135,9 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           ),
         ),
         const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _model,
-                decoration: const InputDecoration(labelText: 'Modelo'),
-              ),
-            ),
-            const SizedBox(width: 12),
-            SizedBox(
-              width: 160,
-              child: TextField(
-                controller: _budget,
-                keyboardType: TextInputType.number,
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-                ],
-                decoration: const InputDecoration(
-                  labelText: 'Teto do mês',
-                  prefixText: 'US\$ ',
-                  helperText: '0 = sem teto',
-                ),
-              ),
-            ),
-          ],
+        TextField(
+          controller: _model,
+          decoration: const InputDecoration(labelText: 'Modelo'),
         ),
         const SizedBox(height: 16),
         const Text(
@@ -217,8 +191,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           ),
         ),
         const SizedBox(height: 12),
-        const _CostMeter(),
-        const SizedBox(height: 12),
         Align(
           alignment: Alignment.centerRight,
           child: FilledButton(
@@ -235,8 +207,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
                 'ai_model': _model.text.trim().isEmpty
                     ? 'claude-opus-4-8'
                     : _model.text.trim(),
-                'ai_monthly_budget_usd':
-                    double.tryParse(_budget.text.replaceAll(',', '.')) ?? 10,
                 'platform_settings': _overridesComEstaAba(),
               });
               if (mounted) {
@@ -251,99 +221,6 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// O medidor de gasto do mês. Sem surpresa na fatura.
-class _CostMeter extends ConsumerWidget {
-  const _CostMeter();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final usage = ref.watch(aiUsageProvider);
-    return usage.when(
-      loading: () => const SizedBox(
-        height: 20,
-        child: Center(
-          child: SizedBox(
-            width: 16,
-            height: 16,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-        ),
-      ),
-      error: (e, _) => Text(
-        'Não foi possível ler o uso: $e',
-        style: const TextStyle(fontSize: 12, color: AppColors.danger),
-      ),
-      data: (u) {
-        final teto = u.monthBudgetUsd;
-        final frac = teto > 0 ? (u.monthCostUsd / teto).clamp(0.0, 1.0) : 0.0;
-        final perto = teto > 0 && frac >= 0.8;
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: AppColors.secondaryContainer,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Text(
-                    'Gasto do mês',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                  ),
-                  const Spacer(),
-                  Text(
-                    teto > 0
-                        ? 'US\$ ${u.monthCostUsd.toStringAsFixed(2)} / ${teto.toStringAsFixed(0)}'
-                        : 'US\$ ${u.monthCostUsd.toStringAsFixed(2)}',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      color: perto ? AppColors.danger : AppColors.textPrimary,
-                    ),
-                  ),
-                ],
-              ),
-              if (teto > 0) ...[
-                const SizedBox(height: 8),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: frac,
-                    minHeight: 6,
-                    backgroundColor: Colors.white,
-                    color: perto ? AppColors.danger : AppColors.success,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 8),
-              Text(
-                '${u.calls} chamada(s) · ${u.inputTokens} tokens de entrada · '
-                '${u.outputTokens} de saída · ${u.cacheReadTokens} lidos do cache',
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  color: AppColors.textMuted,
-                ),
-              ),
-              if (u.reason != null) ...[
-                const SizedBox(height: 6),
-                Text(
-                  u.reason!,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: AppColors.warning,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
     );
   }
 }

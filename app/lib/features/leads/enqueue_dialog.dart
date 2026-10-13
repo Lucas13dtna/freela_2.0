@@ -158,7 +158,6 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
       if (mounted) setState(() => _aiError = '$e');
     } finally {
       if (mounted) setState(() => _analyzing = false);
-      ref.invalidate(aiUsageProvider);
     }
   }
 
@@ -185,7 +184,6 @@ class _EnqueueDialogState extends ConsumerState<EnqueueDialog> {
       if (mounted) setState(() => _aiError = '$e');
     } finally {
       if (mounted) setState(() => _drafting = false);
-      ref.invalidate(aiUsageProvider);
     }
   }
 

@@ -47,7 +47,6 @@ class AppStatus {
   /// poller morre ou a plataforma esta bloqueada.
   final Map<String, bool> pollingRunning;
   final bool aiEnabled;
-  final double aiCostThisMonthUsd;
 
   /// Contratos fechados aguardando entrega na MoveSet Metrics.
   final int outboxPending;
@@ -68,7 +67,6 @@ class AppStatus {
     required this.pollingEnabled,
     this.pollingRunning = const {},
     required this.aiEnabled,
-    required this.aiCostThisMonthUsd,
     required this.outboxPending,
     required this.minAcceptablePrice,
   });
@@ -94,8 +92,6 @@ class AppStatus {
             (k, v) => MapEntry(k, v == true),
           ),
       aiEnabled: j['ai_enabled'] as bool? ?? false,
-      aiCostThisMonthUsd:
-          (j['ai_cost_this_month_usd'] as num?)?.toDouble() ?? 0,
       outboxPending: (j['outbox_pending'] as num?)?.toInt() ?? 0,
       minAcceptablePrice: (j['min_acceptable_price'] as num?)?.toDouble() ?? 0,
     );

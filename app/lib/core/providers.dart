@@ -43,7 +43,7 @@ final settingsProvider = FutureProvider<Map<String, dynamic>>(
   (ref) => ref.watch(apiProvider).settings(),
 );
 
-/// Medidor de uso/custo da IA no mês.
+/// Se a IA pode ser chamada (ligada e com chave).
 final aiUsageProvider = FutureProvider(
   (ref) => ref.watch(apiProvider).aiUsage(),
 );
