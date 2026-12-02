@@ -5,13 +5,23 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from freela import config
 from freela.db.models import Platform, Setting
 
 _engine: Engine | None = None
+
+
+def _sqlite_pragmas(dbapi_conn, _record) -> None:
+    """WAL + espera por lock: o app grava de várias threads (requests, pollers,
+    fila, bot) e, no modo padrão, uma escrita concorrente dava "database is locked"."""
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA busy_timeout=5000")
+    cur.execute("PRAGMA synchronous=NORMAL")
+    cur.close()
 
 
 def get_engine() -> Engine:
@@ -22,6 +32,8 @@ def get_engine() -> Engine:
             config.database_url(),
             connect_args={"check_same_thread": False},
         )
+        if config.database_url().startswith("sqlite"):
+            event.listen(_engine, "connect", _sqlite_pragmas)
     return _engine
 
 

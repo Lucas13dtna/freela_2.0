@@ -373,7 +373,10 @@ async def analyze_lead(lead_id: int, session: Session = Depends(get_session)):
     lead = session.get(Lead, lead_id)
     if lead is None:
         raise HTTPException(status_code=404, detail="lead não encontrado")
-    if not ai.is_available(session):
+    # Fora do event loop: `is_available` pode esperar até 30 s pelo `claude auth
+    # status`, e a análise até 240 s pelo `claude -p`. No loop, isso congelava o
+    # /health, o WebSocket, os pollers e o bot do Telegram durante a análise.
+    if not await run_in_threadpool(ai.is_available, session):
         raise HTTPException(status_code=400, detail=ai.unavailable_reason(session) or "IA indisponível")
 
     # A IA precisa do briefing COMPLETO — o card traz só um trecho. Abre a
@@ -388,7 +391,7 @@ async def analyze_lead(lead_id: int, session: Session = Depends(get_session)):
         session.refresh(lead)
 
     try:
-        analysis = ai.analyze_briefing(session, lead)
+        analysis = await run_in_threadpool(ai.analyze_briefing, session, lead)
     except ai.AiUnavailable as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return AiAnalysisOut(**analysis.model_dump())
