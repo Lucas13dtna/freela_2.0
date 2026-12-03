@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -61,15 +62,34 @@ __all__ = [
 #: caso de o app ficar aberto sozinho.
 BLOCK_COOLDOWN = timedelta(hours=2)
 
-#: Minimizar sem roubar o foco (`SW_SHOWMINNOACTIVE`).
+#: Como esconder a janela — a história de três tentativas.
 #:
-#: A primeira tentativa de "esconder a janela" foi jogá-la para
-#: `--window-position=-32000,-32000`. Não funciona: o Windows PRENDE a janela na
-#: área de trabalho virtual, então ela reaparecia numa borda, mostrando só uma
-#: tirinha. Minimizar é o que uma pessoa faz com uma janela que não quer ver — e
-#: dá certo porque a janela continua existindo, com tamanho e métricas reais.
-_SW_SHOWMINNOACTIVE = 7
+#: 1. `--window-position=-32000,-32000`. Não funciona: o Windows PRENDE a janela
+#:    na área de trabalho virtual, então ela reaparecia numa borda, mostrando só
+#:    uma tirinha.
+#: 2. Minimizar (`SW_SHOWMINNOACTIVE`). A janela continua existindo, com
+#:    métricas reais, mas fica na barra de tarefas e — medido em 26/10/2026 —
+#:    CONTINUA COM O FOCO quando o tinha: o que o Lucas digitasse ia para o
+#:    Chrome minimizado.
+#: 3. (a atual) Janela RESTAURADA, mas transparente (alpha 0), atravessável
+#:    pelo mouse (`WS_EX_TRANSPARENT`) e fora da barra de tarefas e do Alt+Tab
+#:    (`WS_EX_TOOLWINDOW`). Para o Chrome é uma janela normal, coberta, que não
+#:    é estrangulada (`--disable-backgrounding-occluded-windows`, que o
+#:    Patchright já passa). Medido: 19 ms por clique, rAF a 59/s. Veio do
+#:    Social Poster, onde a janela minimizada deixava cada clique em 1,3 s.
+_SW_HIDE = 0
+_SW_SHOWNOACTIVATE = 4
+_SW_MINIMIZE = 6
+_SW_SHOWNA = 8
 _SW_RESTORE = 9
+
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x20
+_WS_EX_TOOLWINDOW = 0x80
+_WS_EX_APPWINDOW = 0x40000
+_WS_EX_LAYERED = 0x80000
+_LWA_ALPHA = 0x2
+_ESTILO_OCULTO = _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW
 
 
 def launch_kwargs(headless: bool = False, offscreen: bool = False) -> dict:
@@ -179,8 +199,8 @@ def _pids_do_perfil() -> set[int]:
     return nossos
 
 
-def _comandar_janelas_do_perfil(comando: int) -> int:
-    """Aplica um `ShowWindow` às janelas do nosso Chrome. Devolve quantas achou.
+def _janelas_do_perfil() -> list[int]:
+    """Os `HWND` das janelas do nosso Chrome (lista vazia fora do Windows).
 
     Substitui o `--window-position=-32000,-32000`, que não funcionava: o Windows
     PRENDE a janela na área de trabalho virtual, então em vez de sumir ela
@@ -204,35 +224,53 @@ def _comandar_janelas_do_perfil(comando: int) -> int:
     Playwright espera um quadro a cada evento de mouse: clique ~2s, cada passo
     do `mouse.move` ~1s, `human_click` ~13s. O remédio está em
     `launch_kwargs` (`--disable-gpu-vsync`, `--disable-frame-rate-limit`).
+
+    **Revisto em 26/10/2026:** esconder deixou de ser minimizar — ver o bloco
+    das constantes. As duas flags ficam: protegem o caso de o Lucas minimizar
+    a janela à mão (medido: sem elas, 1130 ms por clique minimizada).
     """
     if sys.platform != "win32":
-        return 0
+        return []
     nossos = _pids_do_perfil()
     if not nossos:
-        return 0
+        return []
 
     import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    atingidas = 0
+    achadas: list[int] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _visitar(hwnd, _lparam):
-        nonlocal atingidas
         # Só janelas de topo com título: o Chrome cria várias janelas-fantasma
-        # (mensagens, GPU) que não têm nada a ver com o que aparece na tela.
+        # (mensagens, GPU) que não têm nada a ver com o que aparece na tela. A
+        # janela escondida CONTINUA visível para o Windows (alpha 0 não é
+        # invisível), e por isso o restaurar ainda a encontra.
         if not user32.IsWindowVisible(hwnd) or not user32.GetWindowTextLengthW(hwnd):
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value in nossos:
-            user32.ShowWindow(hwnd, comando)
-            atingidas += 1
+            achadas.append(hwnd)
         return True
 
     user32.EnumWindows(_visitar, 0)
-    return atingidas
+    return achadas
+
+
+def _trocar_estilo(user32, hwnd: int, estilo: int) -> None:
+    """Troca o estilo estendido com a janela oculta por um instante.
+
+    A barra de tarefas só relê `WS_EX_TOOLWINDOW` numa transição de
+    visibilidade: sem o `SW_HIDE`/`SW_SHOWNA`, o botão da janela ficava lá,
+    apontando para uma janela que ninguém vê.
+    """
+    user32.ShowWindow(hwnd, _SW_HIDE)
+    user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, estilo)
+    if estilo & _WS_EX_LAYERED:
+        user32.SetLayeredWindowAttributes(hwnd, 0, 0, _LWA_ALPHA)
+    user32.ShowWindow(hwnd, _SW_SHOWNA)
 
 
 #: Quanto da janela precisa estar visível para a posição salva ser aceitável.
@@ -289,12 +327,53 @@ def _reparar_posicao_salva() -> bool:
     return True
 
 
-def _minimizar_janelas_do_perfil() -> int:
-    return _comandar_janelas_do_perfil(_SW_SHOWMINNOACTIVE)
+def _esconder_janelas_do_perfil() -> int:
+    """Esconde sem minimizar e sem ficar com o foco. Idempotente.
+
+    Devolve quantas janelas achou.
+    """
+    if sys.platform != "win32":
+        return 0
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    janelas = _janelas_do_perfil()
+    for hwnd in janelas:
+        estilo = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+        if estilo & _ESTILO_OCULTO != _ESTILO_OCULTO:
+            _trocar_estilo(user32, hwnd, (estilo | _ESTILO_OCULTO) & ~_WS_EX_APPWINDOW)
+        if user32.GetForegroundWindow() == hwnd:
+            # O Chrome pega o foco ao abrir. Invisível e com o foco, ele recebia
+            # o que o Lucas digitasse. Medido: só `SW_MINIMIZE` entrega o foco
+            # à janela anterior (`SW_SHOWMINNOACTIVE` e `SW_HIDE` o deixam no
+            # Chrome), e a troca não é síncrona — restaurar na hora devolvia o
+            # foco ao Chrome em duas de três rodadas.
+            user32.ShowWindow(hwnd, _SW_MINIMIZE)
+            prazo = time.monotonic() + 0.5
+            while user32.GetForegroundWindow() == hwnd and time.monotonic() < prazo:
+                time.sleep(0.02)
+            time.sleep(0.1)
+        if user32.IsIconic(hwnd):
+            # Minimizada (por aqui, pela versão antiga, ou à mão): restaurar
+            # SEM ativar.
+            user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+    return len(janelas)
 
 
 def _restaurar_janelas_do_perfil() -> int:
-    return _comandar_janelas_do_perfil(_SW_RESTORE)
+    if sys.platform != "win32":
+        return 0
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    janelas = _janelas_do_perfil()
+    for hwnd in janelas:
+        estilo = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+        if estilo & _ESTILO_OCULTO:
+            # Tirar `WS_EX_LAYERED` desfaz o alpha junto.
+            _trocar_estilo(user32, hwnd, estilo & ~_ESTILO_OCULTO)
+        user32.ShowWindow(hwnd, _SW_RESTORE)
+    return len(janelas)
 
 
 class BrowserBlocked(Exception):
@@ -551,14 +630,14 @@ class BrowserManager:
         formulário) travaria no próprio lock que já segura.
 
         Aqui a operação continua dona da sessão; a janela só deixa de estar
-        minimizada para o Lucas conseguir clicar no que precisa.
+        escondida para o Lucas conseguir clicar no que precisa.
         """
         _restaurar_janelas_do_perfil()
 
     def rehide_window(self) -> None:
         """Reesconde, se era para estar escondida. No-op se não era."""
         if self._offscreen:
-            _minimizar_janelas_do_perfil()
+            _esconder_janelas_do_perfil()
 
     async def screenshot_evidence(self, name: str) -> str | None:
         """Guarda uma foto da tela no momento do bloqueio.
@@ -600,23 +679,25 @@ class BrowserManager:
                 **launch_kwargs()
             )
             self._tab = None
-            if offscreen:
+            # `self._offscreen`, não o argumento: o Chrome leva segundos para
+            # subir, e o interruptor pode ter mudado nesse meio-tempo.
+            if self._offscreen:
                 await self._esconder()
-            log.info("Chrome iniciado (escondido=%s)", offscreen)
+            log.info("Chrome iniciado (escondido=%s)", self._offscreen)
 
     async def _esconder(self) -> None:
-        """Minimiza a janela, depois que ela existe.
+        """Esconde a janela, depois que ela existe.
 
         Precisa ser DEPOIS do launch (e não um argumento de linha de comando):
-        a janela só pode ser minimizada quando já tem um handle. A espera curta
+        a janela só pode ser escondida quando já tem um handle. A espera curta
         é porque o Chrome cria a janela alguns milissegundos após o processo
-        responder — sem ela, o `EnumWindows` não acha nada para minimizar.
+        responder — sem ela, o `EnumWindows` não acha nada para esconder.
         """
         for _ in range(10):
-            if _minimizar_janelas_do_perfil():
+            if _esconder_janelas_do_perfil():
                 return
             await asyncio.sleep(0.2)
-        log.warning("não consegui minimizar a janela do Chrome")
+        log.warning("não consegui esconder a janela do Chrome")
 
     async def stop(self) -> None:
         async with self._life_lock:
@@ -647,24 +728,30 @@ class BrowserManager:
             )
 
     async def set_offscreen(self, offscreen: bool) -> None:
-        """Esconde (minimiza) a janela, ou traz de volta.
+        """Esconde a janela (transparente, não minimizada), ou traz de volta.
 
         Não derruba mais o navegador para alternar. A versão anterior dava
         `stop()` + `start()` porque a posição da janela era um argumento de
         linha de comando — e reiniciar o Chrome para mudar onde a janela fica é
-        caro, mexe no lock do perfil e mata páginas em voo. Minimizar é uma
+        caro, mexe no lock do perfil e mata páginas em voo. Esconder é uma
         chamada ao Windows sobre uma janela que já existe.
+
+        **Não pega o `_op_lock`, de propósito.** Isto não toca em aba nenhuma, só
+        na janela, e o interruptor serve para depurar: é no meio de uma busca ou
+        de um envio que se quer ver o navegador. Esperando o lock, o comando só
+        valeria quando a operação que se queria olhar já tivesse acabado.
         """
-        async with self._op_lock:
-            if self._offscreen == offscreen and self._context is not None:
-                return
-            self._offscreen = offscreen
-            if self._context is None:
-                return  # vale na próxima vez que o navegador subir
-            if offscreen:
-                await self._esconder()
-            else:
-                _restaurar_janelas_do_perfil()
+        if self._offscreen == offscreen:
+            return
+        self._offscreen = offscreen
+        if self._context is None:
+            return  # vale na próxima vez que o navegador subir
+        if not offscreen:
+            _restaurar_janelas_do_perfil()
+        elif not self._manual_hold:
+            # Em uso manual a janela é do Lucas (login, conferência): quem
+            # reesconde é o `end_manual`, quando ele terminar.
+            await self._esconder()
 
     # ------------------------------------------------------------------
     # O único caminho de acesso
@@ -783,7 +870,7 @@ class BrowserManager:
                 # Chamada direta em vez de `_esconder()`: aquele repete por 2s
                 # esperando a janela EXISTIR, o que aqui já é certo.
                 if self._offscreen and len(self._context.pages) > abertas_antes:
-                    _minimizar_janelas_do_perfil()
+                    _esconder_janelas_do_perfil()
 
                 yield paginas
             finally:
@@ -839,7 +926,7 @@ class BrowserManager:
         """Devolve o navegador à automação — e reesconde, se era para estar."""
         self._manual_hold = False
         if self._offscreen:
-            _minimizar_janelas_do_perfil()
+            _esconder_janelas_do_perfil()
         log.info("uso manual encerrado; automação liberada")
 
     async def is_logged_in(self, url: str, logged_out_marker: str) -> bool:

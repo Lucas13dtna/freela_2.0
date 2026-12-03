@@ -49,7 +49,7 @@ async def lifespan(app: FastAPI):
     # projeto reaparece na busca como se estivesse aberto.
     from sqlmodel import Session
 
-    from freela.db.session import get_engine
+    from freela.db.session import get_engine, get_setting
     from freela.services.followup import sweep_auto_lost
     from freela.services.poller import supervisor
     from freela.services.leads import rescore_all
@@ -59,6 +59,12 @@ async def lifespan(app: FastAPI):
         n = recover_orphaned_sends(session)
         if n:
             log.warning("%d envio(s) interrompido(s) marcado(s) para revisão", n)
+
+        # O ajuste da janela vale desde o início. O `_offscreen` nasce False, e
+        # quem sobe o Chrome sem informar nada (`begin_manual`, `session_pages`)
+        # usaria esse False: a janela ficaria à vista, com o ajuste ligado, até
+        # o app fechar, porque com o Chrome aberto o `start()` não faz nada.
+        await browser.set_offscreen(bool(get_setting(session, "browser_offscreen")))
 
         # Assume a derrota do que passou do prazo sem notícia. Roda também em
         # `GET /sent`, que é onde ela quase sempre acontece; aqui é para o caso
@@ -94,7 +100,13 @@ async def lifespan(app: FastAPI):
         # por rota, para não criar um segundo interruptor que possa divergir.
         supervisor.reconcile(session)
 
+        # O bot do Telegram (propostas pelo celular), se estiver configurado.
+        from freela.services.telegram_bot import bot as telegram_bot
+
+        telegram_bot.reconcile(session)
+
     yield
+    telegram_bot.stop()
     # Os pollers ANTES do navegador: um ciclo acordando com o Chrome já fechado
     # falharia no meio de uma varredura, e o log terminaria com um erro que não
     # aconteceu de verdade.
@@ -238,8 +250,12 @@ async def shutdown() -> dict[str, object]:
     perfil, com o Python já morto e ninguém para fechá-lo.
     """
     from freela.services.poller import supervisor
+    from freela.services.telegram_bot import bot as telegram_bot
 
     await supervisor.stop_all()
+    # O bot também: um "Analisar" tocado no celular nesta janela abriria o
+    # Chrome de novo — o mesmo órfão do parágrafo acima.
+    await telegram_bot.stop_and_wait()
     await browser.stop()
     log.info("navegador fechado a pedido do app; seguro matar o processo agora")
     return {"ok": True}

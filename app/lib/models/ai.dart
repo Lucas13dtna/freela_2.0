@@ -38,25 +38,27 @@ class AiAnalysis {
   );
 }
 
-/// Espelha `AiUsageOut` — se a IA pode ser chamada. Sem custo nem teto: o
-/// saldo real só a API sabe, e a falha dela chega como erro na tela.
+/// Espelha `AiUsageOut` — se a IA pode ser chamada. Ela sai só pelo plano
+/// Claude (assinatura), nunca pela API paga.
 class AiUsage {
   final bool enabled;
-  final bool hasKey;
   final String? reason;
+
+  /// 'plan' quando o plano pode atender; null quando não.
+  final String? source;
 
   const AiUsage({
     required this.enabled,
-    required this.hasKey,
     required this.reason,
+    this.source,
   });
 
-  /// A IA está pronta para uso (ligada e com chave)?
+  /// A IA está pronta para uso (ligada e com o plano logado)?
   bool get available => reason == null;
 
   factory AiUsage.fromJson(Map<String, dynamic> j) => AiUsage(
     enabled: j['enabled'] as bool? ?? false,
-    hasKey: j['has_key'] as bool? ?? false,
     reason: j['reason'] as String?,
+    source: j['source'] as String?,
   );
 }

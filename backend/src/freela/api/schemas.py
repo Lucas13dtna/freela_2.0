@@ -374,11 +374,12 @@ class AiAnalysisOut(BaseModel):
 
 
 class AiUsageOut(BaseModel):
-    """Se a IA pode ser chamada. Sem custo nem teto: o saldo real só a API sabe."""
+    """Se a IA pode ser chamada. Ela sai só pelo plano Claude (assinatura)."""
 
     enabled: bool
-    has_key: bool
     reason: str | None = None
+    #: "plan" quando o plano pode atender; None quando não.
+    source: str | None = None
 
 
 class DraftRequest(BaseModel):

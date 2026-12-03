@@ -181,6 +181,7 @@ class _BrowserToggle extends ConsumerWidget {
       onPressed: () async {
         await ref.read(apiProvider).setOffscreen(!foraDaTela);
         ref.invalidate(statusProvider);
+        ref.invalidate(settingsProvider); // é o mesmo interruptor dos Ajustes
       },
       icon: Icon(
         foraDaTela ? Icons.visibility_off : Icons.visibility,

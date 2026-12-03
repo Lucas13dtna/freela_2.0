@@ -172,6 +172,35 @@ class TestValidacaoDaRota:
     def _patch(self, client, valores):
         return client.patch("/settings", json={"values": valores})
 
+    @pytest.fixture
+    def janela(self, monkeypatch) -> list[bool]:
+        """O que chegou ao navegador, sem subir navegador nenhum."""
+        from freela.browser import browser
+
+        pedidos: list[bool] = []
+
+        async def _falso(offscreen: bool) -> None:
+            pedidos.append(offscreen)
+
+        monkeypatch.setattr(browser, "set_offscreen", _falso)
+        return pedidos
+
+    def test_salvar_nos_ajustes_aplica_na_janela_aberta(self, client, janela):
+        """Sem isto o interruptor gravava e o Chrome aberto continuava igual."""
+        assert self._patch(client, {"browser_offscreen": True}).status_code == 200
+        assert janela == [True]
+
+    def test_salvar_outro_ajuste_nao_mexe_na_janela(self, client, janela):
+        assert self._patch(client, {"search_pages": 2}).status_code == 200
+        assert janela == []
+
+    def test_botao_da_tela_de_leads_tambem_grava_o_ajuste(self, client, janela):
+        """São o mesmo interruptor: os dois não podem discordar."""
+        client.post("/browser/offscreen", params={"offscreen": True})
+
+        assert janela == [True]
+        assert client.get("/settings").json()["values"]["browser_offscreen"] is True
+
     def test_chave_de_topo_desconhecida_e_400(self, client):
         assert self._patch(client, {"nao_existe": 1}).status_code == 400
 

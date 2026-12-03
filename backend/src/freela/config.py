@@ -133,6 +133,15 @@ DEFAULT_SETTINGS: dict[str, object] = {
     #: Só vale no modo poll; a busca manual continua descartando na hora.
     "lead_ttl_hours": 6,
     "notify_min_score": 75,
+    #: Aviso no CELULAR, pelo Telegram: o mesmo aviso de "projetos novos" da
+    #: notificação do Windows, para quando você não está na frente do PC. Sai
+    #: do backend, no mesmo ponto e com o mesmo critério (`notify_min_score`).
+    #: O token é do bot que VOCÊ cria no @BotFather — segredo, como a chave da
+    #: API. O chat_id é descoberto sozinho no "Conectar e testar" (você manda
+    #: /start para o bot e o backend lê quem falou com ele).
+    "telegram_enabled": False,
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
     # Busca: quantas páginas da listagem varrer por vez. Três páginas ≈ 60
     # projetos. Varridas EM PARALELO, uma aba por página (ver o escalonamento
     # acima).
@@ -143,17 +152,22 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # Não existe mais interruptor de headless. Medimos: em headless o Chrome
     # anunciava `Sec-CH-UA: "HeadlessChrome";v="149"` em toda requisição — o
     # disfarce entregava, a cada requisição, exatamente o que tentava esconder.
-    # Agora é sempre o Chrome real e visível; este ajuste só decide se a janela
-    # fica na sua frente ou num canto fora da tela. O fingerprint é o mesmo nos
-    # dois casos. Ver browser.launch_kwargs.
+    # Agora é sempre o Chrome real; este ajuste só decide se a janela aparece ou
+    # fica transparente, fora da barra de tarefas. O fingerprint é o mesmo nos
+    # dois casos, e a troca vale na hora. Ver browser.launch_kwargs.
     # ------------------------------------------------------------------
     "browser_offscreen": False,
     # IA (opcional — sem chave, o app cai no template estático)
     "ai_enabled": False,
-    "ai_model": "claude-opus-4-8",
-    #: Chave da API da Anthropic. Também pode vir de ANTHROPIC_API_KEY no
-    #: ambiente; a variável de ambiente tem prioridade. É um app local de um
-    #: usuário só, então a chave vive no banco local — nunca sai da máquina.
+    "ai_model": "claude-sonnet-5-5",
+    #: Sem efeito desde 02/12/2026: o plano do Claude é o único caminho da IA
+    #: (não há mais fallback para a API paga). Ver services.ai.
+    "ai_use_plan": True,
+    #: Caminho do executável `claude`, se não estiver no PATH nem num dos
+    #: lugares de sempre (extensão do VS Code, ~/.local/bin, npm). Vazio = achar.
+    "ai_claude_cli": "",
+    #: Sem uso desde 02/12/2026: a IA sai só pelo plano. Fica no catálogo para
+    #: que uma chave já salva continue redigida nas respostas da API local.
     "ai_api_key": "",
     #: Contexto ESTÁVEL do Lucas — vai no prefixo cacheável do system prompt
     #: (prompt caching). Nada de datas ou dados voláteis aqui, senão o cache

@@ -4,12 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../../models/ai.dart';
 import '../leads/platform_tabs.dart';
 import 'settings_screen.dart';
 
-/// IA (Claude API) — opcional. Liga/desliga, chave e modelo. Sem chave, o app
-/// funciona no template estático. Não há teto nem medidor de gasto: o saldo
-/// real só a API sabe, e quando falta crédito a chamada falha com o motivo.
+/// IA — opcional. Liga/desliga, plano Claude primeiro, chave da API de
+/// fallback e modelo. Sem plano nem chave, o app funciona no template
+/// estático. Não há teto nem medidor de gasto: quando o plano bate no limite ou
+/// falta crédito na API, a chamada falha com o motivo.
 class AiSettings extends ConsumerStatefulWidget {
   final Map<String, dynamic> values;
   const AiSettings({super.key, required this.values});
@@ -17,12 +19,8 @@ class AiSettings extends ConsumerStatefulWidget {
   ConsumerState<AiSettings> createState() => _AiSettingsState();
 }
 
-/// Sentinela combinada com o backend: "mantenha a chave já salva, não troque".
-/// O backend nunca devolve a chave real; devolve isto quando há uma configurada.
-const _secretKept = '__KEEP__';
 
 class _AiSettingsState extends ConsumerState<AiSettings> {
-  late final TextEditingController _key;
   late final TextEditingController _model;
   final _guidance = TextEditingController();
   final _maxChars = TextEditingController();
@@ -34,26 +32,29 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
   String _plataforma = 'workana';
   String? _carregadaPara;
   late bool _enabled;
-  late bool _hadKey; // já existe uma chave salva no backend?
-  bool _obscure = true;
 
   @override
   void initState() {
     super.initState();
     final v = widget.values;
-    // A chave NUNCA chega em texto puro: vem o marcador (_secretKept) ou vazio.
-    // O campo começa vazio; só se digita algo para TROCAR.
-    _hadKey = (v['ai_api_key'] as String?) == _secretKept;
-    _key = TextEditingController();
     _model = TextEditingController(
-      text: (v['ai_model'] as String?) ?? 'claude-opus-4-8',
+      text: (v['ai_model'] as String?) ?? 'claude-sonnet-5-5',
     );
     _enabled = (v['ai_enabled'] as bool?) ?? false;
   }
 
+  /// Por onde a IA está saindo agora, segundo o backend.
+  String _origem(AiUsage? u) {
+    if (u == null) return '';
+    if (u.reason != null) return u.reason!;
+    if (u.source == 'plan') {
+      return 'Saindo pelo plano Claude (assinatura). Nunca usa a API paga.';
+    }
+    return '';
+  }
+
   @override
   void dispose() {
-    _key.dispose();
     _model.dispose();
     _guidance.dispose();
     _maxChars.dispose();
@@ -98,9 +99,9 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
     return SettingsCard(
       title: 'Inteligência artificial',
       subtitle:
-          'A IA lê o briefing e redige a proposta. É opcional: sem chave, o app '
-          'usa o template. A assinatura Claude Pro NÃO cobre a API — a chave é '
-          'criada no Console da Anthropic e cobrada por uso (≈ US\$ 3 / 100 propostas).',
+          'A IA lê o briefing e redige a proposta. Usa primeiro o seu plano '
+          'Claude (o login do Claude Code neste computador); a chave da API, '
+          'cobrada por uso, fica de reserva para quando o plano falhar.',
       children: [
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
@@ -112,28 +113,14 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           value: _enabled,
           onChanged: (v) => setState(() => _enabled = v),
         ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _key,
-          obscureText: _obscure,
-          decoration: InputDecoration(
-            labelText: 'Chave da API (ANTHROPIC_API_KEY)',
-            hintText: _hadKey
-                ? '•••••••• (uma chave já está salva)'
-                : 'sk-ant-...',
-            helperText: _hadKey
-                ? 'Deixe em branco para manter a chave atual; digite para trocá-la.'
-                : 'Fica só neste computador. O backend nunca a devolve pela API.',
-            helperMaxLines: 2,
-            suffixIcon: IconButton(
-              icon: Icon(
-                _obscure ? Icons.visibility : Icons.visibility_off,
-                size: 18,
-              ),
-              onPressed: () => setState(() => _obscure = !_obscure),
+        if (_origem(ref.watch(aiUsageProvider).value).isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              _origem(ref.watch(aiUsageProvider).value),
+              style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
             ),
           ),
-        ),
         const SizedBox(height: 12),
         TextField(
           controller: _model,
@@ -195,26 +182,13 @@ class _AiSettingsState extends ConsumerState<AiSettings> {
           alignment: Alignment.centerRight,
           child: FilledButton(
             onPressed: () async {
-              final typed = _key.text.trim();
-              // Vazio + já havia chave = manter (envia a sentinela). Vazio sem
-              // chave = limpar. Preenchido = trocar.
-              final keyValue = typed.isNotEmpty
-                  ? typed
-                  : (_hadKey ? _secretKept : '');
               await saveSettings(context, ref, {
                 'ai_enabled': _enabled,
-                'ai_api_key': keyValue,
                 'ai_model': _model.text.trim().isEmpty
-                    ? 'claude-opus-4-8'
+                    ? 'claude-sonnet-5-5'
                     : _model.text.trim(),
                 'platform_settings': _overridesComEstaAba(),
               });
-              if (mounted) {
-                setState(() {
-                  _hadKey = keyValue.isNotEmpty;
-                  _key.clear();
-                });
-              }
               ref.invalidate(aiUsageProvider);
             },
             child: const Text('Salvar'),

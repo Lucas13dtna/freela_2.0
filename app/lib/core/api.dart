@@ -314,6 +314,19 @@ class Api {
   }
 
   // ---------------------------------------------------------------------
+  // Telegram — aviso de projetos novos no celular
+  // ---------------------------------------------------------------------
+
+  /// Descobre o seu chat com o bot e manda uma mensagem de teste. Levanta
+  /// `ApiException` com o motivo (token inválido, faltou o /start...).
+  Future<void> testTelegram() async {
+    final r = await http
+        .post(_u('/telegram/test'))
+        .timeout(const Duration(seconds: 40));
+    await _decode(r);
+  }
+
+  // ---------------------------------------------------------------------
   // IA (Claude API) — opcional
   // ---------------------------------------------------------------------
 
@@ -423,11 +436,11 @@ class Api {
     return ((await _decode(r) as Map)['rescored'] as int);
   }
 
-  /// Manda a janela do Chrome para um canto fora da tela, ou traz de volta.
+  /// Esconde a janela do Chrome, ou traz de volta. Vale na hora e fica salvo.
   ///
   /// Substituiu o antigo `setHeadless`. O navegador agora é SEMPRE o Chrome
-  /// real e visível: em headless ele anunciava `Sec-CH-UA: "HeadlessChrome"`
-  /// em toda requisição, o que entregava a automação de graça.
+  /// real: em headless ele anunciava `Sec-CH-UA: "HeadlessChrome"` em toda
+  /// requisição, o que entregava a automação de graça.
   Future<void> setOffscreen(bool offscreen) async {
     await _decode(
       await http.post(_u('/browser/offscreen', {'offscreen': offscreen})),

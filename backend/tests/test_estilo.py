@@ -129,7 +129,6 @@ class TestARedacaoPassaPeloFiltro:
             for chave, valor in config.DEFAULT_SETTINGS.items():
                 set_setting(s, chave, valor)
             set_setting(s, "ai_enabled", True)
-            set_setting(s, "ai_api_key", "sk-de-mentira")
             s.add(
                 Lead(
                     id=1,
@@ -145,34 +144,16 @@ class TestARedacaoPassaPeloFiltro:
         monkeypatch.setattr(ai, "get_engine", lambda: engine)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
-        class Uso:
-            input_tokens = 10
-            output_tokens = 5
+        from freela.services import claude_plan
 
-        class Final:
-            usage = Uso()
-
-        class Stream:
-            #: Parte o travessão entre pedaços, como o streaming real faz.
-            text_stream = ["Vi seu briefing", " —", " é o que faço."]
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                return False
-
-            def get_final_message(self):
-                return Final()
-
-        class Mensagens:
-            def stream(self, **_kw):
-                return Stream()
-
-        class Cliente:
-            messages = Mensagens()
-
-        monkeypatch.setattr(ai, "_client", lambda _s: Cliente())
+        monkeypatch.setattr(claude_plan, "find_cli", lambda override="": "claude.exe")
+        monkeypatch.setattr(claude_plan, "logged_in", lambda cli: True)
+        #: Parte o travessão entre pedaços, como o streaming real faz.
+        monkeypatch.setattr(
+            claude_plan,
+            "stream_text",
+            lambda *a: iter(["Vi seu briefing", " —", " é o que faço."]),
+        )
         return engine
 
     def test_o_texto_chega_sem_travessao(self, redacao):

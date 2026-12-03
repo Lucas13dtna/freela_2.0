@@ -68,8 +68,9 @@ from freela.platforms.base import (
 from freela.services import ai, analytics, anexos, followup, outbox, poller
 from freela.services import leads as leads_service
 from freela.services import queue as queue_service
-from freela.services import strategy
+from freela.services import strategy, telegram
 from freela.services import templates as templates_service
+from freela.services.telegram_bot import bot as telegram_bot
 from freela.services.templates import render_message
 
 log = logging.getLogger("freela.api")
@@ -355,7 +356,8 @@ async def full_description(lead_id: int, session: Session = Depends(get_session)
 
 
 # ----------------------------------------------------------------------
-# IA (Claude API) — opcional. Sem chave, tudo cai no template estático.
+# IA — só pelo plano Claude (nunca a API paga). Opcional: sem o plano,
+# tudo cai no template estático.
 # ----------------------------------------------------------------------
 
 
@@ -363,8 +365,8 @@ async def full_description(lead_id: int, session: Session = Depends(get_session)
 def ai_usage(session: Session = Depends(get_session)):
     return AiUsageOut(
         enabled=bool(get_setting(session, "ai_enabled")),
-        has_key=bool(ai.api_key(session)),
         reason=ai.unavailable_reason(session),
+        source=ai.source(session),
     )
 
 
@@ -1022,7 +1024,7 @@ async def retry_queued(proposal_id: int, session: Session = Depends(get_session)
 #: A chave da Metrics entra aqui pelo mesmo motivo da chave da IA: o
 #: backend escuta em localhost, e uma resposta que a carrega é uma chave
 #: a um `fetch` de distância.
-_SECRET_SETTINGS = {"ai_api_key", "metrics_api_key"}
+_SECRET_SETTINGS = {"ai_api_key", "metrics_api_key", "telegram_bot_token"}
 #: Sentinela que a UI reenvia intacto quando você NÃO quer trocar a chave.
 SECRET_KEPT = "__KEEP__"
 
@@ -1033,6 +1035,24 @@ def _redact_settings(values: dict) -> dict:
         # Devolve só se há algo salvo (marcador), nunca o valor real.
         out[k] = SECRET_KEPT if out.get(k) else ""
     return out
+
+
+@router.post("/telegram/test")
+async def telegram_test(session: Session = Depends(get_session)):
+    """Conecta o bot (descobre o seu chat) e manda uma mensagem de teste.
+
+    Para o bot antes: o `getUpdates` da descoberta brigaria com o long polling
+    dele. E religa depois — com o chat recém-descoberto, é a hora em que ele
+    passa a poder ligar pela primeira vez.
+    """
+    await telegram_bot.stop_and_wait()
+    try:
+        chat_id = await telegram.connect_and_test(session)
+    except telegram.TelegramError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    finally:
+        telegram_bot.reconcile(session)
+    return {"ok": True, "chat_id": chat_id}
 
 
 @router.get("/settings", response_model=SettingsOut)
@@ -1098,10 +1118,19 @@ async def patch_settings(patch: SettingsPatch, session: Session = Depends(get_se
         set_setting(session, key, value)
     session.commit()
 
+    # Mesmo princípio do poller logo abaixo: `start()` e `ensure_started()` não
+    # fazem nada com o Chrome já aberto, então sem isto o interruptor só valeria
+    # quando o navegador fosse reaberto.
+    if "browser_offscreen" in patch.values:
+        await browser.set_offscreen(bool(patch.values["browser_offscreen"]))
+
     # Ligar `polling_enabled` nos Ajustes tem que ligar o poller AGORA, não no
     # próximo restart. "Mudei o ajuste e nada aconteceu" é o modo de falha que
     # `_migrate_queue_pacing` documenta ter custado caro.
     poller.supervisor.reconcile(session)
+    # Idem para o bot do Telegram: desligar o aviso nos Ajustes para de
+    # escutar o celular na hora.
+    telegram_bot.reconcile(session)
 
     await bus.status_changed()
     return SettingsOut(
@@ -1135,15 +1164,20 @@ async def start_browser(offscreen: bool = False):
 
 
 @router.post("/browser/offscreen", response_model=BrowserStatus)
-async def toggle_offscreen(offscreen: bool):
-    """Manda a janela para um canto fora da tela, ou traz de volta.
+async def toggle_offscreen(offscreen: bool, session: Session = Depends(get_session)):
+    """Esconde a janela do Chrome, ou traz de volta. Vale na hora e fica salvo.
 
     Substitui o antigo interruptor de headless, que era um interruptor de
     DETECÇÃO disfarçado de conveniência: medimos que, em headless, o Chrome
     anunciava `Sec-CH-UA: "HeadlessChrome"` em toda requisição. Agora o
-    navegador é sempre o Chrome real e visível; isto só decide onde a janela
-    fica. O login sobrevive à troca — o perfil é persistente.
+    navegador é sempre o Chrome real; isto só decide se a janela aparece. O
+    login sobrevive à troca — o perfil é persistente.
+
+    Grava o ajuste junto: é o mesmo interruptor dos Ajustes, e os dois não podem
+    discordar sobre o que vale na próxima abertura.
     """
+    set_setting(session, "browser_offscreen", offscreen)
+    session.commit()
     await browser.set_offscreen(offscreen)
     await bus.status_changed()
     return _browser_status()

@@ -10,6 +10,7 @@ import 'bid_rules_editor.dart';
 import 'portfolios_settings.dart';
 import 'template_settings.dart';
 import 'polling_settings.dart';
+import 'telegram_settings.dart';
 
 /// Ajustes. Tira do banco (onde só o dev mexia) e põe na sua mão: preços por
 /// tipo de serviço, ritmo da fila, template, IA, portfólios e anexos.
@@ -40,7 +41,11 @@ class SettingsScreen extends ConsumerWidget {
           // ordem em que o Lucas pensa sobre as duas coisas.
           PollingSettings(values: values),
           const SizedBox(height: 16),
+          TelegramSettings(values: values),
+          const SizedBox(height: 16),
           _FilaEnvio(values: values),
+          const SizedBox(height: 16),
+          _Navegador(values: values),
           const SizedBox(height: 16),
           _PerdaAutomatica(values: values),
           const SizedBox(height: 16),
@@ -271,6 +276,38 @@ class _MetricsState extends ConsumerState<_Metrics> {
 
 // ---------------------------------------------------------------------------
 
+/// A janela do Chrome. Fica fora de "Fila e envio" porque o navegador é um só
+/// para o app inteiro, e fora do botão Salvar porque é ferramenta de depuração:
+/// vale no instante do toque, inclusive com uma busca ou um envio em andamento.
+class _Navegador extends ConsumerWidget {
+  final Map<String, dynamic> values;
+  const _Navegador({required this.values});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SettingsCard(
+      title: 'Navegador',
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text(
+            'Esconder a janela do Chrome',
+            style: TextStyle(fontSize: 14),
+          ),
+          subtitle: const Text(
+            'Ligado, o Chrome trabalha invisível, fora da tela e da barra de '
+            'tarefas. Desligue para ver a automação acontecendo. Vale na hora, '
+            'mesmo no meio de uma busca ou de um envio.',
+            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+          ),
+          value: (values['browser_offscreen'] as bool?) ?? false,
+          onChanged: (v) => saveSettings(context, ref, {'browser_offscreen': v}),
+        ),
+      ],
+    );
+  }
+}
+
 class _FilaEnvio extends ConsumerStatefulWidget {
   final Map<String, dynamic> values;
   const _FilaEnvio({required this.values});
@@ -287,7 +324,6 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
   final _maxDay = TextEditingController();
   final _connects = TextEditingController();
   final _pages = TextEditingController();
-  late bool _offscreen;
 
   /// Espelha `get_platform_setting`: override se houver, global se não.
   Map<String, dynamic> _vigentes(Map<String, dynamic> s) {
@@ -307,13 +343,6 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
     _maxDay.text = '${(v['queue_max_per_day'] as num?)?.toInt() ?? 15}';
     _connects.text = '${(v['connects_budget_per_day'] as num?)?.toInt() ?? 0}';
     _pages.text = '${(v['search_pages'] as num?)?.toInt() ?? 3}';
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    final v = widget.values;
-    _offscreen = (v['browser_offscreen'] as bool?) ?? false;
   }
 
   @override
@@ -346,13 +375,7 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
       ...daPlataforma,
     };
 
-    // `browser_offscreen` fica FORA das abas: é um ajuste do navegador, que é
-    // um só para o app inteiro. Uma janela escondida na Workana e visível na
-    // Upwork não é uma configuração possível.
-    await saveSettings(context, ref, {
-      'platform_settings': over,
-      'browser_offscreen': _offscreen,
-    });
+    await saveSettings(context, ref, {'platform_settings': over});
   }
 
   @override
@@ -437,22 +460,6 @@ class _FilaEnvioState extends ConsumerState<_FilaEnvio> {
           label: 'Páginas por busca',
           controller: _pages,
           help: 'Varridas em paralelo, uma aba por página. 3 ≈ 60 projetos.',
-        ),
-        const SizedBox(height: 12),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text(
-            'Esconder a janela do Chrome',
-            style: TextStyle(fontSize: 14),
-          ),
-          subtitle: const Text(
-            'Manda a janela para um canto fora da tela. O navegador é sempre '
-            'o Chrome real: o modo headless entregava a automação no header '
-            'de toda requisição.',
-            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
-          ),
-          value: _offscreen,
-          onChanged: (v) => setState(() => _offscreen = v),
         ),
         const SizedBox(height: 8),
         Align(

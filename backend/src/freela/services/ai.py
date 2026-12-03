@@ -1,6 +1,13 @@
-"""Camada de IA (Claude API).
+"""Camada de IA: só pelo PLANO do Claude, nunca pela API paga.
 
-Duas chamadas por lead, ambas OPCIONAIS — sem chave da API, tudo cai no template
+**De onde vem a IA (02/12/2026).** Toda chamada sai pelo plano do Claude (a
+assinatura, pelo Claude Code logado nesta máquina, `services.claude_plan`).
+Até esta data havia um fallback para a API cobrada por uso quando o plano
+falhava; saiu por decisão do Lucas: só o limite da assinatura. Se o plano não
+atende (CLI ausente, login vencido, limite da janela de 5h), a chamada falha com
+o motivo e tudo cai no template estático, como sempre que a IA está indisponível.
+
+Duas chamadas por lead, ambas OPCIONAIS — sem IA, tudo cai no template
 estático e nenhuma tela quebra:
 
 1. **Análise do briefing** (`analyze_briefing`) — saída estruturada via tool-use:
@@ -13,21 +20,15 @@ estático e nenhuma tela quebra:
    antes de chegar à tela, que apaga as marcas de texto gerado — hoje o
    travessão entre espaços.
 
-**Prompt caching:** o prefixo ESTÁVEL (perfil do Lucas + catálogo de portfólio)
-vai no `system` com `cache_control`. O briefing volátil vai na mensagem do
-usuário — assim o prefixo é reaproveitado entre chamadas e o custo despenca.
-
-**Sem teto nem medidor de gasto.** Existiu um (custo ESTIMADO por chamada,
-somado no mês), e bloqueou a IA em 10/2026 com créditos sobrando: a estimativa
-não enxerga recargas nem o saldo real. Quem sabe se há crédito é a API — quando
-falta, a chamada falha e `_erro_da_api` traduz o motivo para a tela.
+O prefixo ESTÁVEL (perfil do Lucas + catálogo de portfólio) vem primeiro no
+system prompt e o briefing volátil vai na mensagem, a mesma ordem que favorece o
+cache do lado da Anthropic.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 from collections.abc import Iterator
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -36,7 +37,7 @@ from sqlmodel import Session, select
 from freela import config
 from freela.db.models import Lead, Platform, PortfolioItem, Proposal
 from freela.db.session import get_engine, get_platform_setting, get_setting
-from freela.services import estilo, templates
+from freela.services import claude_plan, estilo, templates
 from freela.services.anexos import group_by_suffix
 from freela.services.money import format_amount
 from freela.services.naming import client_display_name
@@ -54,61 +55,57 @@ class AiUnavailable(Exception):
 # --------------------------------------------------------------------------
 
 
-def api_key(session: Session) -> str:
-    """A chave: ANTHROPIC_API_KEY no ambiente tem prioridade sobre o banco."""
-    return (os.environ.get("ANTHROPIC_API_KEY") or str(get_setting(session, "ai_api_key") or "")).strip()
+def plan_cli(session: Session) -> str | None:
+    """O `claude` a usar pelo plano, ou None se o plano não puder atender.
+
+    None quando o CLI não foi achado ou não está logado numa conta claude.ai.
+    (`ai_use_plan` deixou de valer em 02/12/2026: o plano é o único caminho.)
+    """
+    cli = claude_plan.find_cli(str(get_setting(session, "ai_claude_cli") or ""))
+    if cli and claude_plan.logged_in(cli):
+        return cli
+    return None
+
+
+def source(session: Session) -> str | None:
+    """"plan" quando a IA pode sair pelo plano; None quando não pode."""
+    return "plan" if plan_cli(session) else None
 
 
 def is_available(session: Session) -> bool:
     if not bool(get_setting(session, "ai_enabled")):
         return False
-    return bool(api_key(session))
+    return source(session) is not None
 
 
 def unavailable_reason(session: Session) -> str | None:
     """Por que a IA não está disponível — para a UI explicar em vez de só falhar."""
     if not bool(get_setting(session, "ai_enabled")):
         return "A IA está desligada nos Ajustes."
-    if not api_key(session):
-        return "Sem chave da API. Adicione-a nos Ajustes."
+    if source(session) is None:
+        return (
+            "Sem plano Claude: faça login no Claude Code (claude auth login). "
+            "A IA usa só a assinatura, nunca a API paga."
+        )
     return None
 
 
+def _plano_falhou(exc: Exception) -> None:
+    """Uma falha do plano vira o erro da tela. Não existe outro caminho."""
+    claude_plan.forget_auth()  # login vencido? a próxima consulta refaz
+    raise AiUnavailable(
+        f"O plano Claude não atendeu ({exc}). A IA usa só a assinatura: "
+        "tente de novo quando o limite da janela liberar."
+    ) from exc
+
+
+def _system_texto(blocos: list[dict]) -> str:
+    """O system prompt em texto puro, para o plano (o CLI não tem cache_control)."""
+    return "\n\n".join(b["text"] for b in blocos)
+
+
 def _model(session: Session) -> str:
-    return str(get_setting(session, "ai_model") or "claude-opus-4-8")
-
-
-def _client(session: Session):
-    key = api_key(session)
-    if not key:
-        raise AiUnavailable("Sem chave da API.")
-    import anthropic
-
-    return anthropic.Anthropic(api_key=key)
-
-
-def _erro_da_api(exc: Exception) -> AiUnavailable:
-    """Traduz a falha da Claude API num motivo legível para a tela.
-
-    Sem crédito, a API responde 400 com "Your credit balance is too low..." —
-    é o caso que importa aqui, já que não há mais teto local adivinhando.
-    """
-    import anthropic
-
-    msg = getattr(exc, "message", None) or str(exc)
-    log.warning("falha na Claude API: %s", msg)
-    if "credit balance" in msg.lower():
-        return AiUnavailable(
-            "Sem crédito na conta da Anthropic. Adicione créditos no Console "
-            "(Plans & Billing) e tente de novo."
-        )
-    if isinstance(exc, anthropic.AuthenticationError):
-        return AiUnavailable("A chave da API foi recusada. Confira-a nos Ajustes.")
-    if isinstance(exc, anthropic.RateLimitError):
-        return AiUnavailable("Limite de requisições da API atingido. Espere um pouco e tente de novo.")
-    if isinstance(exc, anthropic.APIConnectionError):
-        return AiUnavailable("Sem conexão com a API da Anthropic. Tente de novo.")
-    return AiUnavailable(f"A API da Anthropic recusou a chamada: {msg}")
+    return str(get_setting(session, "ai_model") or "claude-sonnet-5-5")
 
 
 # --------------------------------------------------------------------------
@@ -411,58 +408,38 @@ def analyze_briefing(session: Session, lead: Lead) -> BriefingAnalysis:
     if not is_available(session):
         raise AiUnavailable(unavailable_reason(session) or "IA indisponível.")
 
-    import anthropic
-
-    client = _client(session)
     model = _model(session)
     plataforma = platform_of(session, lead)
     teto = PORTFOLIO_MAX_SUGERIDOS.get(plataforma or "", PORTFOLIO_MAX_SUGERIDOS_PADRAO)
-    try:
-        resp = client.messages.create(
-            model=model,
-            # Folgado de propósito: nos modelos atuais o raciocínio é sempre
-            # ligado e gasta deste mesmo teto. Com 1024, uma análise que pensasse
-            # um pouco mais seria cortada antes de fechar o JSON.
-            max_tokens=8000,
-            system=_system_blocks(session, plataforma),
-            output_config={"format": {"type": "json_schema", "schema": _ANALYSIS_SCHEMA}},
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        "Leia este briefing e registre a análise.\n"
-                        "1. PRINCIPAL — portfólios: escolha pelo ref do catálogo os "
-                        f"que mais provam experiência no que a vaga pede, no máximo "
-                        f"{teto}, do mais aderente para o menos. Prefira o mesmo "
-                        "formato e nicho a um trabalho só bonito.\n"
-                        "2. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
-                        "EXATAMENTE UM sufixo — o grupo que mais combina com o "
-                        "briefing — e devolva só o sufixo, nunca nomes de arquivo.\n"
-                        "3. Texto curto e objetivo: o resumo diz só a ENTREGA "
-                        "esperada; os pontos de atenção são frases curtas, só os "
-                        "que mudam a decisão de propor ou o preço.\n\n"
-                        + _briefing_text(lead)
-                    ),
-                }
-            ],
-        )
-    except anthropic.APIError as e:
-        raise _erro_da_api(e) from e
+    system = _system_blocks(session, plataforma)
+    pedido = (
+        "Leia este briefing e registre a análise.\n"
+        "1. PRINCIPAL — portfólios: escolha pelo ref do catálogo os "
+        f"que mais provam experiência no que a vaga pede, no máximo "
+        f"{teto}, do mais aderente para o menos. Prefira o mesmo "
+        "formato e nicho a um trabalho só bonito.\n"
+        "2. Anexos: se houver GRUPOS DE ANEXOS no catálogo, escolha "
+        "EXATAMENTE UM sufixo — o grupo que mais combina com o "
+        "briefing — e devolva só o sufixo, nunca nomes de arquivo.\n"
+        "3. Texto curto e objetivo: o resumo diz só a ENTREGA "
+        "esperada; os pontos de atenção são frases curtas, só os "
+        "que mudam a decisão de propor ou o preço.\n\n"
+        + _briefing_text(lead)
+    )
 
-    # A chamada já foi PAGA neste ponto. Se a resposta vier fora do formato,
-    # devolve um erro explicado — não um 500 opaco.
-    if resp.stop_reason == "refusal":
-        raise AiUnavailable("A IA recusou analisar este briefing.")
-    if resp.stop_reason == "max_tokens":
-        raise AiUnavailable("A análise passou do limite de tamanho. Tente de novo.")
-    texto = next((b.text for b in resp.content if getattr(b, "type", None) == "text"), "")
+    cli = plan_cli(session)
+    if not cli:
+        raise AiUnavailable(unavailable_reason(session) or "IA indisponível.")
     try:
-        dados = json.loads(texto) if texto else {}
-    except ValueError:
-        log.warning("análise não é JSON: %r", texto[:500])
-        dados = {}
-    if not isinstance(dados, dict) or not dados:
-        raise AiUnavailable("A IA não devolveu uma análise estruturada. Tente de novo.")
+        dados = claude_plan.run_json(
+            cli, model, _system_texto(system), pedido, _ANALYSIS_SCHEMA
+        )
+        log.info("análise do lead %s pelo plano Claude", lead.id)
+    except claude_plan.PlanRefused as e:
+        raise AiUnavailable("A IA recusou analisar este briefing.") from e
+    except claude_plan.PlanFailed as e:
+        _plano_falhou(e)
+
     try:
         analysis = BriefingAnalysis.model_validate(dados)
     except ValidationError as e:
@@ -715,27 +692,33 @@ def draft_proposal_stream(lead_id: int, amount: float, extra: str | None = None)
         if lead is None:
             raise AiUnavailable("Lead não encontrado.")
 
-        import anthropic
-
-        client = _client(session)
         model = _model(session)
+        system = _system_blocks(session, platform_of(session, lead))
+        prompt = _draft_prompt(session, lead, amount, extra)
+
+        # Só pelo plano. O primeiro pedaço é puxado AQUI para uma falha antes
+        # dele (limite da janela, login vencido) chegar como erro explicado, não
+        # como texto vazio. Depois dele, uma falha no meio encerra o texto.
+        cli = plan_cli(session)
+        if not cli:
+            raise AiUnavailable(unavailable_reason(session) or "IA indisponível.")
+        pedacos = claude_plan.stream_text(cli, model, _system_texto(system), prompt)
         try:
-            with client.messages.stream(
-                model=model,
-                # Folgado: o raciocínio dos modelos atuais é sempre ligado e gasta
-                # deste teto. O TAMANHO da proposta é controlado no prompt
-                # (`draft_max_chars`), não aqui — cortar aqui truncaria a frase.
-                max_tokens=8000,
-                system=_system_blocks(session, platform_of(session, lead)),
-                messages=[{"role": "user", "content": _draft_prompt(session, lead, amount, extra)}],
-            ) as stream:
-                # O texto passa pelo filtro de estilo ANTES de chegar à tela.
-                #
-                # Aqui e não na rota: este é o único ponto por onde a redação sai, e
-                # filtrar na saída significa que o que você lê é exatamente o que
-                # será enviado. Filtrar depois, no envio, mostraria na tela um texto
-                # e mandaria outro — a diferença é pequena, e é justamente por isso
-                # que ninguém a notaria.
-                yield from estilo.filtrar_stream(stream.text_stream)
-        except anthropic.APIError as e:
-            raise _erro_da_api(e) from e
+            primeiro = next(pedacos, "")
+        except claude_plan.PlanRefused as e:
+            raise AiUnavailable("A IA recusou redigir esta proposta.") from e
+        except claude_plan.PlanFailed as e:
+            _plano_falhou(e)
+        log.info("redação do lead %s pelo plano Claude", lead_id)
+
+        def do_plano() -> Iterator[str]:
+            yield primeiro
+            try:
+                yield from pedacos
+            except (claude_plan.PlanFailed, claude_plan.PlanRefused) as e:
+                log.warning("plano Claude caiu no meio da redação: %s", e)
+                raise AiUnavailable(f"O plano Claude caiu no meio da redação: {e}") from e
+
+        # O texto passa pelo filtro de estilo ANTES de chegar à tela: o que se lê
+        # é exatamente o que será enviado.
+        yield from estilo.filtrar_stream(do_plano())

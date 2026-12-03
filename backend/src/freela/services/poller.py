@@ -36,6 +36,7 @@ from freela.db.session import (
 )
 from freela.platforms.base import ChallengeDetected, NotLoggedIn, SearchFilters
 from freela.services import leads as leads_service
+from freela.services import telegram
 
 log = logging.getLogger("freela.poller")
 
@@ -286,6 +287,9 @@ class LeadPoller:
             best_title=melhor.title,
             best_score=melhor.score,
         )
+        # O mesmo aviso no celular, se o Telegram estiver configurado. Nunca
+        # levanta: um aviso que não sai não derruba a varredura.
+        await telegram.notify_hot_leads(session, self.platform, quentes)
         return len(quentes)
 
 

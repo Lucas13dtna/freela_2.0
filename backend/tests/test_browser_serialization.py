@@ -223,7 +223,7 @@ class TestJanelaEscondida:
 
         chamadas: list[int] = []
         monkeypatch.setattr(
-            b, "_minimizar_janelas_do_perfil", lambda: chamadas.append(1) or 1
+            b, "_esconder_janelas_do_perfil", lambda: chamadas.append(1) or 1
         )
         return chamadas
 
@@ -251,6 +251,59 @@ class TestJanelaEscondida:
             pass
 
         assert minimizacoes == []
+
+
+class TestInterruptorDaJanela:
+    """O interruptor dos Ajustes: esconder e mostrar valem NA HORA."""
+
+    @pytest.fixture
+    def janela(self, monkeypatch) -> list[str]:
+        from freela import browser as b
+
+        chamadas: list[str] = []
+        monkeypatch.setattr(
+            b, "_esconder_janelas_do_perfil", lambda: chamadas.append("esconder") or 1
+        )
+        monkeypatch.setattr(
+            b, "_restaurar_janelas_do_perfil", lambda: chamadas.append("mostrar") or 1
+        )
+        return chamadas
+
+    async def test_mostrar_nao_espera_a_operacao_em_andamento(self, manager, janela):
+        """É no meio da busca ou do envio que se quer ver o navegador.
+
+        Se isto voltar a pegar o `_op_lock`, o `wait_for` estoura: a operação só
+        termina depois do comando, e o comando ficaria esperando a operação.
+        """
+        manager._offscreen = True
+
+        async with manager.session("busca longa"):
+            await asyncio.wait_for(manager.set_offscreen(False), timeout=1)
+            assert janela == ["mostrar"]
+
+    async def test_esconder_durante_uso_manual_fica_para_o_fim(self, manager, janela):
+        """A janela do login não pode sumir enquanto o Lucas digita a senha."""
+        manager._manual_hold = True
+
+        await manager.set_offscreen(True)
+        assert janela == []
+
+        manager.end_manual()
+        assert janela == ["esconder"]
+
+    async def test_sem_navegador_aberto_so_guarda_para_quando_subir(self, janela):
+        manager = BrowserManager()
+
+        await manager.set_offscreen(True)
+
+        assert manager.offscreen is True
+        assert janela == []
+
+    async def test_repetir_o_mesmo_valor_nao_mexe_na_janela(self, manager, janela):
+        """Salvar de novo não pode roubar o foco trazendo a janela à frente."""
+        await manager.set_offscreen(False)
+
+        assert janela == []
 
 
 class TestPosicaoDaJanela:
